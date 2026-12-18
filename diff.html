@@ -1,0 +1,455 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MobileWork 项目协同 · 与现网方案对照说明</title>
+  <style>
+    :root {
+      --bg: #f6f8fc;
+      --surface: #ffffff;
+      --border: #e5eaf3;
+      --ink-1: #0f172a;
+      --ink-2: #334155;
+      --ink-3: #64748b;
+      --brand: #2563eb;
+      --brand-50: #eff6ff;
+      --brand-100: #dbeafe;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--ink-1);
+      line-height: 1.55;
+    }
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: rgba(255, 255, 255, 0.92);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+      padding: 10px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .topbar-brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 14px;
+      color: var(--ink-1);
+    }
+    .topbar-nav {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .topbar-link {
+      text-decoration: none;
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--ink-2);
+      padding: 6px 12px;
+      border-radius: 999px;
+      border: 1px solid transparent;
+      transition: all 0.14s;
+    }
+    .topbar-link:hover {
+      background: var(--brand-50);
+      color: var(--brand);
+    }
+    .topbar-link.is-active {
+      background: var(--brand-50);
+      color: var(--brand);
+      border-color: #bfdbfe;
+      font-weight: 600;
+    }
+    .wrap {
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 24px 24px 56px;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+    .hero {
+      background: linear-gradient(135deg, #ffffff 0%, #f1f6ff 100%);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 26px 28px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 24px;
+      flex-wrap: wrap;
+    }
+    .hero-eyebrow {
+      display: inline-block;
+      font-size: 12px;
+      font-weight: 600;
+      color: #b45309;
+      background: #fef3c7;
+      padding: 3px 10px;
+      border-radius: 999px;
+      margin-bottom: 10px;
+    }
+    .hero h1 {
+      margin: 0 0 8px;
+      font-size: 22px;
+      font-weight: 700;
+    }
+    .hero p {
+      margin: 0;
+      max-width: 760px;
+      font-size: 14px;
+      color: var(--ink-2);
+    }
+    .primary-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      text-decoration: none;
+      background: var(--brand);
+      color: #fff;
+      font-size: 13.5px;
+      font-weight: 600;
+      padding: 10px 18px;
+      border-radius: 10px;
+      border: none;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .primary-btn:hover { background: #1d4ed8; }
+    .section {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 22px 24px;
+    }
+    .section-head {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      margin-bottom: 16px;
+    }
+    .section-head h2 {
+      margin: 0 0 4px;
+      font-size: 17px;
+      font-weight: 700;
+    }
+    .section-sub {
+      font-size: 13px;
+      color: var(--ink-3);
+    }
+    .principles-grid {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 12px;
+    }
+    @media (max-width: 1024px) {
+      .principles-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    .principle-card {
+      background: #f8fafc;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 14px 16px;
+    }
+    .principle-num {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 26px;
+      height: 22px;
+      border-radius: 6px;
+      background: var(--brand-50);
+      color: var(--brand);
+      font-size: 12px;
+      font-weight: 700;
+      margin-bottom: 8px;
+    }
+    .principle-card h3 {
+      margin: 0 0 6px;
+      font-size: 14px;
+      font-weight: 700;
+    }
+    .principle-card p {
+      margin: 0;
+      font-size: 12.5px;
+      color: var(--ink-2);
+    }
+    .filter-bar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .filter-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 12px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: #fff;
+      color: var(--ink-2);
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .filter-pill.is-active {
+      background: var(--brand);
+      border-color: var(--brand);
+      color: #fff;
+    }
+    .filter-count {
+      font-size: 11px;
+      opacity: 0.85;
+    }
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+    th {
+      background: #f8fafc;
+      color: var(--ink-3);
+      font-weight: 600;
+      text-align: left;
+      padding: 11px 14px;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    td {
+      padding: 13px 14px;
+      border-bottom: 1px solid #f1f5f9;
+      vertical-align: top;
+      color: var(--ink-2);
+    }
+    tr:last-child td { border-bottom: none; }
+    .col-idx { width: 52px; text-align: center; color: var(--ink-3); font-weight: 600; }
+    .col-mod { width: 22%; font-weight: 600; color: var(--ink-1); }
+    .col-tag { width: 94px; white-space: nowrap; }
+    .col-old { width: 28%; }
+    .tag {
+      display: inline-block;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 600;
+    }
+    .p1-tag-keep { background: #ecfdf5; color: #047857; }
+    .p1-tag-modify { background: #eff6ff; color: #1d4ed8; }
+    .p1-tag-add { background: #f5f3ff; color: #6d28d9; }
+    .p1-tag-defer { background: #f1f5f9; color: #475569; }
+    .row-jump {
+      display: inline-block;
+      margin-top: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--brand);
+      text-decoration: none;
+    }
+    .row-jump:hover { text-decoration: underline; }
+    .acts-grid {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 12px;
+    }
+    @media (max-width: 1024px) {
+      .acts-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    .act-card {
+      text-decoration: none;
+      color: inherit;
+      background: #f8fafc;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      transition: border-color 0.14s, transform 0.14s, box-shadow 0.14s;
+    }
+    .act-card:hover {
+      border-color: #93c5fd;
+      transform: translateY(-2px);
+      box-shadow: 0 8px 20px rgba(37, 99, 235, 0.08);
+    }
+    .act-badge {
+      display: inline-block;
+      width: fit-content;
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--brand);
+      background: var(--brand-50);
+      padding: 2px 8px;
+      border-radius: 6px;
+    }
+    .act-card h3 { margin: 0; font-size: 13.5px; font-weight: 700; }
+    .act-card p { margin: 0; font-size: 12.5px; color: var(--ink-2); flex: 1; }
+    .act-cta { font-size: 12px; font-weight: 600; color: var(--brand); }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-brand">MobileWork 项目协同 · 一期方案</div>
+    <nav class="topbar-nav" aria-label="视图切换">
+      <a class="topbar-link" href="./mindmap.html">功能全景导图</a>
+      <a class="topbar-link" href="./index.html">一期交互原型</a>
+      <a class="topbar-link is-active" href="./diff.html">与现网方案对照</a>
+    </nav>
+  </header>
+
+  <main id="app" class="wrap"></main>
+
+  <script src="./diff-data.js"></script>
+  <script>
+    (function () {
+      const data = window.MW_PHASE1_DIFF_DATA;
+      if (!data) return;
+      let activeFilter = 'all';
+
+      function esc(str) {
+        return String(str == null ? '' : str)
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;');
+      }
+
+      const filterDefs = [
+        ['all', '全部'],
+        ['keep', '保留沿用'],
+        ['modify', '体验优化'],
+        ['add', '新增能力'],
+        ['defer', '后续演进'],
+      ];
+
+      function render() {
+        const items = data.items || [];
+        const visible = activeFilter === 'all'
+          ? items
+          : items.filter((it) => (it.categories || []).includes(activeFilter));
+        const countBy = (cat) =>
+          cat === 'all' ? items.length : items.filter((it) => (it.categories || []).includes(cat)).length;
+
+        const root = document.getElementById('app');
+        root.innerHTML = `
+          <section class="hero">
+            <div>
+              <span class="hero-eyebrow">${esc(data.hero.eyebrow)}</span>
+              <h1>${esc(data.hero.title)}</h1>
+              <p>${esc(data.hero.desc)}</p>
+            </div>
+            <a class="primary-btn" href="./index.html?view=projects">打开一期交互原型 →</a>
+          </section>
+
+          <section class="section">
+            <div class="section-head">
+              <div>
+                <h2>五大核心设计原则</h2>
+                <div class="section-sub">平滑承接桌面端既有习惯，补齐团队日常协作最常卡壳的五个环节</div>
+              </div>
+            </div>
+            <div class="principles-grid">
+              ${(data.principles || []).map((p) => `
+                <article class="principle-card">
+                  <span class="principle-num">${esc(p.num)}</span>
+                  <h3>${esc(p.title)}</h3>
+                  <p>${esc(p.desc)}</p>
+                </article>
+              `).join('')}
+            </div>
+          </section>
+
+          <section class="section">
+            <div class="section-head">
+              <div>
+                <h2>与现网基础版 ${items.length} 条逐项对照</h2>
+                <div class="section-sub">支持按分类快速筛选，点击任意行按钮可直接跳回一期原型对应页面体验</div>
+              </div>
+              <div class="filter-bar">
+                ${filterDefs.map(([key, label]) => `
+                  <button type="button" class="filter-pill ${activeFilter === key ? 'is-active' : ''}" data-filter="${key}">
+                    <span>${esc(label)}</span>
+                    <span class="filter-count">${countBy(key)}</span>
+                  </button>
+                `).join('')}
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th class="col-idx">序号</th>
+                    <th class="col-mod">模块与能力</th>
+                    <th class="col-tag">分类</th>
+                    <th class="col-old">现网基础版情况</th>
+                    <th>一期落地方案</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${visible.map((it) => `
+                    <tr>
+                      <td class="col-idx">${esc(it.id)}</td>
+                      <td class="col-mod">
+                        <div>${esc(it.module)}</div>
+                        ${it.jump ? `<a class="row-jump" href="./index.html?${esc(it.jump)}">${esc(it.jumpLabel)} →</a>` : ''}
+                      </td>
+                      <td class="col-tag"><span class="tag ${esc(it.tagClass)}">${esc(it.actionLabel)}</span></td>
+                      <td class="col-old">${esc(it.oldText)}</td>
+                      <td>${esc(it.newText)}</td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="section">
+            <div class="section-head">
+              <div>
+                <h2>5 步端到端体验路线（点击直达原型场景）</h2>
+                <div class="section-sub">从跨项目待办、自然语言会话、统一 4 列看板验收到自动任务流程与资产预览，完整体验一期闭环</div>
+              </div>
+            </div>
+            <div class="acts-grid">
+              ${(data.acts || []).map((act, idx) => `
+                <a class="act-card" href="./index.html?${esc(act.nav)}">
+                  <span class="act-badge">${esc(act.badge)}</span>
+                  <h3>${esc(act.title)}</h3>
+                  <p>${esc(act.desc)}</p>
+                  <div class="act-cta">前往原型体验第 ${idx + 1} 步 →</div>
+                </a>
+              `).join('')}
+            </div>
+          </section>
+        `;
+
+        root.querySelectorAll('[data-filter]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            activeFilter = btn.getAttribute('data-filter') || 'all';
+            render();
+          });
+        });
+      }
+
+      render();
+    })();
+  </script>
+</body>
+</html>

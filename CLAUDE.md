@@ -13,6 +13,7 @@ npm run dev
 打开验证：
 - 交互原型：`http://127.0.0.1:4173/index.html`
 - 功能全景导图：`http://127.0.0.1:4173/mindmap.html`
+- 与现网方案对照：`http://127.0.0.1:4173/diff.html`
 
 > 如修改了界面布局且需要同步更新功能全景导图截图（需本机具备 `playwright` 与 `ffmpeg`）：
 > ```bash
@@ -28,7 +29,8 @@ npm run dev
 - **`app.js`**：纯原生 IIFE 应用（不依赖打包器），负责视图渲染、事件委托、URL 参数解析（`view` / `tab` / `mode` / `expTab` / `user` / `embed` / `annot`）、权限隔离和 `sessionStorage` 临时持久化。
 - **`styles.css`**：桌面端浅色主题与组件样式表。
 - **`mindmap.html` & `mindmap-data.js` & `mindmap-assets/`**：功能全景导图页面、树形节点数据（`keep` / `merge` / `new` / `defer`）与 25 张 2x WebP 原型截图。
-- **`CONCEPT_AND_DIFF.md`**：设计原则、12 条现网对照表与 5 步体验路线。
+- **`diff.html` & `diff-data.js`**：网页版「与现网方案对照」页面与结构化数据源（五大核心原则、12 条逐项对照表、5 步体验路线），修改对照表时请与 `CONCEPT_AND_DIFF.md` 同步更新。
+- **`CONCEPT_AND_DIFF.md`**：Markdown 版设计原则、12 条现网对照表与 5 步体验路线。
 
 ## 三、开发与修改红线（务必遵守）
 

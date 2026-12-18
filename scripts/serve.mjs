@@ -105,9 +105,10 @@ function listenWithFallback(port, retriesLeft = 15) {
   server.listen(port, HOST, () => {
     const baseUrl = `http://${HOST}:${port}`;
     console.log('');
-    console.log('MobileWork 项目协同 · 一期原型本地预览已启动');
-    console.log(`  交互原型：     ${baseUrl}/index.html`);
+    console.log('MobileWork 项目协同 · 一期方案三件套本地预览已启动');
+    console.log(`  一期交互原型： ${baseUrl}/index.html`);
     console.log(`  功能全景导图： ${baseUrl}/mindmap.html`);
+    console.log(`  与现网对照页： ${baseUrl}/diff.html`);
     console.log('');
     console.log('按 Ctrl+C 停止服务。');
   });

@@ -26,6 +26,7 @@ python3 -m http.server 4173
 启动后在 Chrome 打开：
 - **一期交互原型**：`http://127.0.0.1:4173/index.html`
 - **功能全景导图**：`http://127.0.0.1:4173/mindmap.html`
+- **与现网方案对照**：`http://127.0.0.1:4173/diff.html`
 
 ### 方式 2：直接双击离线打开
 
@@ -45,7 +46,8 @@ python3 -m http.server 4173
 | `mindmap.html` | 交互式「功能全景导图」页面（支持搜索、按分类筛选、右侧高清界面对照与缩放） | 改导图交互或导出能力 |
 | `mindmap-data.js` | 全景导图全部节点数据（沿用 / 融合 / 新增 / 二期）、文案与红框坐标 | 同步新增/改动功能到导图节点 |
 | `mindmap-assets/` | 全景导图使用的 25 张 2x 高清原型截图（`.webp`） | 原型界面大改后重新抓取更新 |
-| `CONCEPT_AND_DIFF.md` | 一期核心设计原则、与现网基础版 12 条对照表与 5 步体验路线 | 同步产品方案说明文档 |
+| `diff.html` & `diff-data.js` | 网页版「与现网方案对照」页面及结构化唯一数据源（五大原则 + 12 条对照 + 5 步路线） | 同步更新与现网差异对照卡片 |
+| `CONCEPT_AND_DIFF.md` | Markdown 版一期核心设计原则、12 条对照表与 5 步体验路线 | 同步文字版产品方案文档 |
 | `scripts/serve.mjs` | 零依赖本地预览静态服务器 | `npm run dev` |
 | `scripts/capture-mindmap-screens.mjs` | 基于 Playwright 的导图 2x 截图自动重抓脚本 | `npm run capture-screens` |
 | `AGENTS.md` / `CLAUDE.md` | 面向 AI 编程助手的协作规范与修改指南 | 让 AI 更快、更稳地按规范改原型 |
