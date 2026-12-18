@@ -1,0 +1,12 @@
+{
+  "name": "mobilework-team-collab-prototype",
+  "version": "1.0.0",
+  "private": true,
+  "description": "MobileWork 项目协同 · 一期落地方案高保真交互原型与功能全景导图（纯前端零构建，支持离线双击与本地静态服务）",
+  "type": "module",
+  "scripts": {
+    "dev": "node scripts/serve.mjs",
+    "start": "node scripts/serve.mjs",
+    "capture-screens": "node scripts/capture-mindmap-screens.mjs"
+  }
+}
