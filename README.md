@@ -66,21 +66,29 @@ python3 -m http.server 4173
 
 ---
 
-## 四、团队 Git 协作流程建议
+## 四、团队 Git 协作流程（Fork + PR，保护主分支）
 
-1. 每次基于最新 `main` 拉取个人修改分支：
+为保护上游 `main` 分支不被直接覆盖，本仓库默认向协作者开放 **`read`（只读）权限**，请通过标准的 **Fork → 修改 → 提 PR** 流程提交改动：
+
+1. **首次协作：Fork 一份到你的个人账号下**
+   - 在仓库主页右上角点击 **Fork**（或使用 `gh repo fork Mobile-Engine-Team/mobilework-team-collab-prototype --clone`），将你的 Fork 仓库克隆到本地；
+   - 建议绑定上游仓库便于同步最新改动：
+     ```bash
+     git remote add upstream https://github.com/Mobile-Engine-Team/mobilework-team-collab-prototype.git
+     ```
+2. **基于最新上游 `main` 切出修改分支**：
    ```bash
-   git checkout main && git pull
-   git checkout -b feat/你的改动简称
+   git fetch upstream
+   git checkout -b feat/你的改动简称 upstream/main
    ```
-2. 本地修改并通过浏览器（`http://127.0.0.1:4173/index.html` 与 `mindmap.html`）自测无报错。
-3. 提交并推送分支，在 GitHub 上发起 **Pull Request** 合并到 `main`：
+3. **本地修改并自测**：在 Chrome 打开 `http://127.0.0.1:4173/index.html`、`mindmap.html`、`diff.html` 确认 0 报错。
+4. **推送到你的 Fork 并在 GitHub 发起 Pull Request**（目标选择 `Mobile-Engine-Team/mobilework-team-collab-prototype` 的 `main`）：
    ```bash
    git add .
    git commit -m "feat: 简述本次原型调整"
    git push -u origin feat/你的改动简称
    ```
-4. 团队评审确认合理后统一合入 `main`。
+5. 仓主评审确认合理后统一合并入 `main`。
 
 ---
 
