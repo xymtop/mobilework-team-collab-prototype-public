@@ -2,9 +2,10 @@
 (function () {
   'use strict';
 
-  var STORAGE_KEY = 'mw_phase1_proto_state_v5';
+  var STORAGE_KEY = 'mw_phase1_proto_state_v7';
   var ENGINE_OPTIONS = ['MobileWork', 'Claude Code', 'Codex', 'OpenClaw'];
-  var state = loadSavedState() || window.MW_INITIAL_DATA();
+  // 每次刷新原型自动恢复最佳初始展示状态（不再从 sessionStorage 还原旧状态）
+  var state = window.MW_INITIAL_DATA();
   var modalState = null; // { kind, ... }
   var memberPopoverOpen = false;
   var roleGuideOpen = false;
@@ -18,6 +19,23 @@
   var scanningHostId = null;
   var expertAiDiagnosis = '';
   var toastTimer = null;
+  var threadCtxMenu = null; // { threadId, x, y, subOpen }
+  var notifyCards = []; // 按群聚合的通知条目：[{ id, projectId, threadId, msgId, projectName, threadName, sender, type, label, summary, mergedCount, time, createdAt }]
+  var notifyCollapsed = false; // false: 极简聚合微展开态 | true: 单行灵动胶囊态
+  var notifyAutoCollapseTimer = null;
+  var notifyAutoCollapseActive = false;
+  var notifyCollapseRemainingMs = 2000;
+  var notifyCollapseStartedAt = 0;
+  var notifyWaveRunId = 0;
+  var notifyHoverPaused = false;
+  var notifyCardTimers = {};
+  var chatHighlightMsgId = null;
+  var chatHighlightTimer = null;
+  var chatBelowNewCountByThread = {};
+  var chatScrollTopByThread = {};
+  var chatIsAtBottomByThread = {};
+  var chatPendingScroll = null; // null | { kind: 'bottom' } | { kind: 'preserve', top: number } | { kind: 'msg', msgId: string }
+  var audioCtx = null;
   var nextId = computeMaxNextId(state);
 
   function loadSavedState() {
@@ -567,6 +585,688 @@
   }
 
   /* ==========================================================================
+     会话未读、红点聚合、免打扰、置顶/归档、右上角通知与音频引擎
+     ========================================================================== */
+  function ensureChatStateMaps() {
+    if (!state.threadPrefsByUser) state.threadPrefsByUser = {};
+    if (!state.unreadMsgIdsByUser) state.unreadMsgIdsByUser = {};
+    if (!state.pinnedCollapsedByUser) state.pinnedCollapsedByUser = {};
+    if (!state.draftByThread) state.draftByThread = {};
+    if (!state.scrollPosByThread) state.scrollPosByThread = {};
+    if (typeof state.chatSoundEnabled !== 'boolean') state.chatSoundEnabled = true;
+  }
+
+  function getThreadPref(threadId, uid) {
+    ensureChatStateMaps();
+    var u = uid || state.currentUserId;
+    var map = state.threadPrefsByUser[u] || {};
+    var p = map[threadId] || {};
+    return {
+      notifyMode: p.notifyMode || 'all', // 'all' | 'mention_me' | 'mute'
+      pinned: !!p.pinned,
+      archived: !!p.archived,
+      manualUnread: !!p.manualUnread,
+    };
+  }
+
+  function setThreadPref(threadId, patch, uid) {
+    ensureChatStateMaps();
+    var u = uid || state.currentUserId;
+    if (!state.threadPrefsByUser[u]) state.threadPrefsByUser[u] = {};
+    var cur = getThreadPref(threadId, u);
+    state.threadPrefsByUser[u][threadId] = Object.assign({}, cur, patch || {});
+    if (patch && patch.archived) {
+      state.threadPrefsByUser[u][threadId].pinned = false;
+    }
+  }
+
+  function getUnreadMsgIds(threadId, uid) {
+    ensureChatStateMaps();
+    var u = uid || state.currentUserId;
+    var byTh = state.unreadMsgIdsByUser[u];
+    if (!byTh || !Array.isArray(byTh[threadId])) return [];
+    return byTh[threadId];
+  }
+
+  function setUnreadMsgIds(threadId, ids, uid) {
+    ensureChatStateMaps();
+    var u = uid || state.currentUserId;
+    if (!state.unreadMsgIdsByUser[u]) state.unreadMsgIdsByUser[u] = {};
+    state.unreadMsgIdsByUser[u][threadId] = ids;
+  }
+
+  function addUnreadMsgId(threadId, msgId, uid) {
+    var list = getUnreadMsgIds(threadId, uid).slice();
+    if (list.indexOf(msgId) === -1) {
+      list.push(msgId);
+      setUnreadMsgIds(threadId, list, uid);
+    }
+  }
+
+  function markSingleMessageRead(threadId, msgId, uid) {
+    var list = getUnreadMsgIds(threadId, uid);
+    var next = list.filter(function (id) { return id !== msgId; });
+    setUnreadMsgIds(threadId, next, uid);
+    if (next.length === 0) {
+      setThreadPref(threadId, { manualUnread: false }, uid);
+    }
+  }
+
+  function markThreadAllRead(threadId, uid) {
+    var u = uid || state.currentUserId;
+    setUnreadMsgIds(threadId, [], u);
+    setThreadPref(threadId, { manualUnread: false }, u);
+    var th = state.threads.find(function (x) { return x.id === threadId; });
+    if (th && th.extraUnreadByUser && th.extraUnreadByUser[u]) {
+      th.extraUnreadByUser[u] = 0;
+    }
+    chatBelowNewCountByThread[threadId] = 0;
+  }
+
+  function getThreadUnreadStats(th, uid) {
+    var u = uid || state.currentUserId;
+    var pref = getThreadPref(th.id, u);
+    var unreadIds = getUnreadMsgIds(th.id, u);
+    var validSet = {};
+    unreadIds.forEach(function (id) { validSet[id] = true; });
+    var mentionMeIds = [];
+    var mentionAllIds = [];
+    var validUnreadCount = 0;
+    (th.messages || []).forEach(function (m) {
+      if (!validSet[m.id]) return;
+      validUnreadCount += 1;
+      if (Array.isArray(m.mentions) && m.mentions.indexOf(u) !== -1) {
+        mentionMeIds.push(m.id);
+      } else if (m.mentionAll) {
+        mentionAllIds.push(m.id);
+      }
+    });
+    var extra = (th.extraUnreadByUser && th.extraUnreadByUser[u]) ? Number(th.extraUnreadByUser[u]) : 0;
+    var totalUnread = validUnreadCount + extra;
+    if (totalUnread === 0 && pref.manualUnread) totalUnread = 1;
+    var isGroupLike = th.kind === 'group' || th.kind === 'small_group';
+    var triggersRedDot = false;
+    if (isGroupLike) {
+      if (pref.archived) {
+        triggersRedDot = pref.notifyMode !== 'mute' && mentionMeIds.length > 0;
+      } else if (pref.notifyMode === 'all') {
+        triggersRedDot = totalUnread > 0;
+      } else if (pref.notifyMode === 'mention_me') {
+        triggersRedDot = mentionMeIds.length > 0;
+      } else {
+        triggersRedDot = false;
+      }
+    }
+    return {
+      pref: pref,
+      totalUnread: totalUnread,
+      displayCount: totalUnread > 99 ? '99+' : (totalUnread > 0 ? String(totalUnread) : ''),
+      mentionMeIds: mentionMeIds,
+      mentionAllIds: mentionAllIds,
+      triggersRedDot: triggersRedDot,
+    };
+  }
+
+  function isThreadVisibleToUser(th, proj, uid) {
+    var u = uid || state.currentUserId;
+    if (!th || !proj || th.projectId !== proj.id) return false;
+    if (th.kind === 'group') return true;
+    if (th.kind === 'small_group') {
+      return Array.isArray(th.members) && th.members.indexOf(u) !== -1;
+    }
+    if (th.kind === 'assistant') {
+      return !th.ownerId || th.ownerId === u;
+    }
+    return false;
+  }
+
+  function projectHasChatRedDot(projId, uid) {
+    return getProjectChatUnreadCount(projId, uid) > 0;
+  }
+
+  function getProjectChatUnreadCount(projId, uid) {
+    var u = uid || state.currentUserId;
+    var proj = getProjectById(projId);
+    if (!proj) return 0;
+    var sum = 0;
+    state.threads.forEach(function (th) {
+      if (!isThreadVisibleToUser(th, proj, u)) return;
+      if (th.kind !== 'group' && th.kind !== 'small_group') return;
+      var st = getThreadUnreadStats(th, u);
+      if (!st.triggersRedDot) return;
+      if (st.pref.archived || st.pref.notifyMode === 'mention_me') {
+        sum += st.mentionMeIds.length;
+      } else {
+        sum += st.totalUnread;
+      }
+    });
+    return sum;
+  }
+
+  function canDeleteThread(th, proj, uid) {
+    var u = uid || state.currentUserId;
+    if (!th || !proj) return false;
+    if (th.kind === 'assistant') return true;
+    if (th.kind === 'group') {
+      return th.creatorId === u || isProjectAdmin(proj, u);
+    }
+    if (th.kind === 'small_group') {
+      return th.creatorId === u || isProjectAdmin(proj, u);
+    }
+    return false;
+  }
+
+  function playNotifyChime(isMention) {
+    ensureChatStateMaps();
+    if (!state.chatSoundEnabled) return;
+    try {
+      var Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return;
+      if (!audioCtx) audioCtx = new Ctx();
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+      var now = audioCtx.currentTime;
+      var notes = isMention ? [659.25, 880.0] : [587.33, 783.99];
+      notes.forEach(function (freq, idx) {
+        var osc = audioCtx.createOscillator();
+        var gain = audioCtx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, now + idx * 0.11);
+        gain.gain.setValueAtTime(0.0001, now + idx * 0.11);
+        gain.gain.exponentialRampToValueAtTime(isMention ? 0.12 : 0.08, now + idx * 0.11 + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.11 + 0.24);
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        osc.start(now + idx * 0.11);
+        osc.stop(now + idx * 0.11 + 0.26);
+      });
+    } catch (e) {}
+  }
+
+  function stopNotifyAutoCollapse() {
+    if (notifyAutoCollapseTimer) {
+      clearTimeout(notifyAutoCollapseTimer);
+      notifyAutoCollapseTimer = null;
+    }
+    notifyAutoCollapseActive = false;
+  }
+
+  function scheduleNotifyAutoCollapse(delayMs) {
+    if (notifyAutoCollapseTimer) {
+      clearTimeout(notifyAutoCollapseTimer);
+      notifyAutoCollapseTimer = null;
+    }
+    var ms = typeof delayMs === 'number' ? delayMs : 2000;
+    notifyAutoCollapseActive = true;
+    notifyCollapseRemainingMs = ms;
+    notifyCollapseStartedAt = Date.now();
+    notifyWaveRunId += 1;
+    renderNotifyCards();
+    if (notifyHoverPaused) return;
+    notifyAutoCollapseTimer = setTimeout(function () {
+      notifyAutoCollapseTimer = null;
+      notifyAutoCollapseActive = false;
+      if (notifyHoverPaused || !notifyCards.length) return;
+      notifyCollapsed = true;
+      renderNotifyCards();
+    }, ms);
+  }
+
+  function dismissNotifyCard(cardId) {
+    if (cardId === 'all') {
+      notifyCards = [];
+      stopNotifyAutoCollapse();
+      Object.keys(notifyCardTimers).forEach(function (k) { clearTimeout(notifyCardTimers[k]); });
+      notifyCardTimers = {};
+      renderNotifyCards();
+      return;
+    }
+    notifyCards = notifyCards.filter(function (c) { return c.id !== cardId; });
+    if (notifyCardTimers[cardId]) {
+      clearTimeout(notifyCardTimers[cardId]);
+      delete notifyCardTimers[cardId];
+    }
+    if (!notifyCards.length) stopNotifyAutoCollapse();
+    renderNotifyCards();
+  }
+
+  function isOnProjectChatPage() {
+    return state.activeView === 'project' && state.activeProjectTab === 'chat';
+  }
+
+  function renderNotifyCards() {
+    var root = document.getElementById('notifyCardRoot');
+    if (!root) return;
+    if (!notifyCards.length || isOnProjectChatPage()) {
+      root.innerHTML = '';
+      return;
+    }
+    ensureChatStateMaps();
+
+    // 按优先级排序：直接 @我 > @所有人 > 普通消息，同优先级按最新时间排前
+    var rank = { mention_me: 3, mention_all: 2, normal: 1 };
+    var sorted = notifyCards.slice().sort(function (a, b) {
+      var diff = (rank[b.type] || 0) - (rank[a.type] || 0);
+      if (diff !== 0) return diff;
+      return (b.createdAt || 0) - (a.createdAt || 0);
+    });
+
+    var groupCount = sorted.length;
+    var totalMsgs = 0;
+    sorted.forEach(function (c) { totalMsgs += (c.mergedCount || 1); });
+    var topItem = sorted[0];
+    var hasMentionMe = sorted.some(function (c) { return c.type === 'mention_me'; });
+    var hasMentionAll = !hasMentionMe && sorted.some(function (c) { return c.type === 'mention_all'; });
+    var dotCls = hasMentionMe ? 'is-me' : (hasMentionAll ? 'is-all' : 'is-normal');
+
+    var chevDownSvg = '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="mw-nh-chev"><path d="M2.5 4.2L6 7.8l3.5-3.6"/></svg>';
+    var chevUpSvg = '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="mw-nh-chev"><path d="M2.5 7.8L6 4.2l3.5 3.6"/></svg>';
+
+    if (notifyCollapsed) {
+      // 单行灵动胶囊态（高度仅 36px，极低占用）
+      var pillSummary = hasMentionMe
+        ? ('<span class="mw-nh-lead is-me">' + esc(topItem.label) + '</span><span class="mw-nh-sub-count">· ' + groupCount + ' 个群 ' + (totalMsgs > 99 ? '99+' : totalMsgs) + ' 条未读</span>')
+        : (hasMentionAll
+            ? ('<span class="mw-nh-lead is-all">' + esc(topItem.label) + '</span><span class="mw-nh-sub-count">· ' + groupCount + ' 个群 ' + (totalMsgs > 99 ? '99+' : totalMsgs) + ' 条</span>')
+            : ('<span class="mw-nh-lead">' + groupCount + ' 个群，' + (totalMsgs > 99 ? '99+' : totalMsgs) + ' 条新消息</span>'));
+
+      root.innerHTML =
+        '<div class="mw-notify-pill" role="status">' +
+          '<button type="button" class="mw-notify-pill-main" data-toggle-notify-collapse="1" title="点击展开查看各群明细">' +
+            '<span class="mw-nh-dot ' + dotCls + '"></span>' +
+            pillSummary +
+          '</button>' +
+          '<div class="mw-nh-actions">' +
+            '<button type="button" class="mw-nh-toggle-btn" data-toggle-notify-collapse="1" title="展开通知明细"><span>展开</span>' + chevDownSvg + '</button>' +
+            '<button type="button" class="mw-nh-icon-btn" data-toggle-chat-sound="1" title="' + (state.chatSoundEnabled ? '提示音已开（点击静音）' : '已静音（点击开启）') + '">' + (state.chatSoundEnabled ? '🔊' : '🔇') + '</button>' +
+            '<button type="button" class="mw-nh-icon-btn" data-notify-close="all" title="关闭全部提醒" aria-label="关闭通知">×</button>' +
+          '</div>' +
+        '</div>';
+      return;
+    }
+
+    // 极简聚合微展开态（宽 304px，紧凑列表，点击任意群直达原文）
+    var rowsHtml = sorted.slice(0, 4).map(function (c) {
+      var tagHtml = '';
+      if (c.type === 'mention_me') {
+        tagHtml = '<span class="mw-nh-tag is-me">' + esc(c.label) + '</span>';
+      } else if (c.type === 'mention_all') {
+        tagHtml = '<span class="mw-nh-tag is-all">' + esc(c.label) + '</span>';
+      }
+      var cntLabel = (c.mergedCount || 1) > 99 ? '99+' : String(c.mergedCount || 1);
+      return '<button type="button" class="mw-nh-row" data-notify-open="' + esc(c.id) + '">' +
+        '<div class="mw-nh-row-main">' +
+          '<div class="mw-nh-row-top">' +
+            '<span class="mw-nh-group">' + esc(c.threadName) + '</span>' +
+            tagHtml +
+          '</div>' +
+          '<div class="mw-nh-row-sub">' + esc(c.projectName) + ' · ' + esc(c.summary) + '</div>' +
+        '</div>' +
+        '<span class="mw-nh-badge' + (c.type === 'normal' ? ' is-normal' : '') + '">' + esc(cntLabel) + '</span>' +
+      '</button>';
+    }).join('');
+
+    var waveBarHtml = notifyAutoCollapseActive
+      ? '<div class="mw-nh-wave-track" aria-hidden="true">' +
+          '<div class="mw-nh-wave-fill ' + dotCls + '" data-wave-run="' + notifyWaveRunId + '"></div>' +
+        '</div>'
+      : '';
+
+    root.innerHTML =
+      '<div class="mw-notify-hub" role="status">' +
+        '<div class="mw-nh-head">' +
+          '<button type="button" class="mw-nh-head-left" data-toggle-notify-collapse="1" title="点击收起为单行胶囊">' +
+            '<span class="mw-nh-dot ' + dotCls + '"></span>' +
+            '<span class="mw-nh-title">' + groupCount + ' 个群，' + (totalMsgs > 99 ? '99+' : totalMsgs) + ' 条未读</span>' +
+          '</button>' +
+          '<div class="mw-nh-actions">' +
+            '<button type="button" class="mw-nh-toggle-btn" data-toggle-notify-collapse="1" title="收起为单行胶囊"><span>收起</span>' + chevUpSvg + '</button>' +
+            '<button type="button" class="mw-nh-icon-btn" data-toggle-chat-sound="1" title="' + (state.chatSoundEnabled ? '提示音已开（点击静音）' : '已静音（点击开启）') + '">' + (state.chatSoundEnabled ? '🔊' : '🔇') + '</button>' +
+            '<button type="button" class="mw-nh-icon-btn" data-notify-close="all" title="关闭" aria-label="关闭通知">×</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="mw-nh-list">' + rowsHtml + '</div>' +
+        waveBarHtml +
+      '</div>';
+  }
+
+  function pushInAppNotification(opts) {
+    var nowMs = Date.now();
+    // 同群消息自动聚合成一行（高优先级提及覆盖低优先级标签，保留计数累加）
+    var rank = { mention_me: 3, mention_all: 2, normal: 1 };
+    var existing = notifyCards.find(function (c) { return c.threadId === opts.threadId; });
+    if (existing) {
+      existing.mergedCount = (existing.mergedCount || 1) + 1;
+      existing.summary = opts.summary;
+      existing.time = opts.time;
+      existing.createdAt = nowMs;
+      if ((rank[opts.type] || 0) >= (rank[existing.type] || 0)) {
+        existing.type = opts.type;
+        existing.label = opts.label;
+        existing.msgId = opts.msgId;
+        existing.sender = opts.sender;
+      }
+      notifyCollapsed = false;
+      playNotifyChime(opts.type !== 'normal');
+      renderNotifyCards();
+      scheduleNotifyAutoCollapse(2000);
+      return;
+    }
+
+    var cardId = 'nc-' + (++nextId);
+    notifyCards.unshift({
+      id: cardId,
+      projectId: opts.projectId,
+      threadId: opts.threadId,
+      msgId: opts.msgId,
+      projectName: opts.projectName,
+      threadName: opts.threadName,
+      sender: opts.sender,
+      type: opts.type,
+      label: opts.label,
+      summary: opts.summary,
+      mergedCount: 1,
+      time: opts.time,
+      createdAt: nowMs,
+    });
+    notifyCollapsed = false;
+    playNotifyChime(opts.type !== 'normal');
+    renderNotifyCards();
+    scheduleNotifyAutoCollapse(2000);
+  }
+
+  function receiveIncomingGroupMessage(opts) {
+    var th = state.threads.find(function (x) { return x.id === opts.threadId; });
+    if (!th) return;
+    var proj = getProjectById(th.projectId);
+    if (!proj) return;
+    var uid = state.currentUserId;
+    var senderUser = getUser(opts.senderId || 'u-lin');
+    var msgId = 'm-' + (++nextId);
+    var msgObj = {
+      id: msgId,
+      sender: senderUser.name,
+      senderId: senderUser.id,
+      time: nowTime(),
+      text: opts.text,
+      mentions: Array.isArray(opts.mentions) ? opts.mentions.slice() : [],
+      mentionAll: !!opts.mentionAll,
+    };
+    th.messages.push(msgObj);
+    proj.updatedAt = '刚刚';
+
+    // 为群内其他成员写入未读（同一条消息只计一次）
+    var recipients = (th.members || []).filter(function (mId) { return mId !== senderUser.id; });
+    recipients.forEach(function (rId) {
+      addUnreadMsgId(th.id, msgId, rId);
+    });
+
+    // 判断当前登录账号的阅读位置
+    var inThisThread = !document.hidden
+      && state.activeView === 'project'
+      && state.activeProjectId === proj.id
+      && state.activeProjectTab === 'chat'
+      && state.activeThreadId === th.id;
+
+    var chatBox = inThisThread ? document.getElementById('chatMessages') : null;
+    var atBottom = false;
+    if (chatBox) {
+      atBottom = (chatBox.scrollHeight - chatBox.scrollTop - chatBox.clientHeight) <= 36;
+    }
+
+    if (inThisThread && atBottom) {
+      // 正在群底部阅读：直接已读，不重复弹窗
+      markSingleMessageRead(th.id, msgId, uid);
+      chatPendingScroll = { kind: 'bottom' };
+      renderAll();
+      return;
+    }
+
+    if (inThisThread && !atBottom && chatBox) {
+      // 翻看历史时保持阅读位置，显示「下方有 N 条新消息」
+      chatBelowNewCountByThread[th.id] = (chatBelowNewCountByThread[th.id] || 0) + 1;
+      chatPendingScroll = { kind: 'preserve', top: chatBox.scrollTop };
+      renderAll();
+      return;
+    }
+
+    // 若当前已在「会话」页（左侧会话列表直接可见所有未读与 @），不弹出右上角站内通知窗
+    if (!document.hidden && isOnProjectChatPage()) {
+      var prefInChat = getThreadPref(th.id, uid);
+      var isMeInChat = msgObj.mentions.indexOf(uid) !== -1;
+      var shouldChimeInChat = (prefInChat.notifyMode === 'all' && (!prefInChat.archived || isMeInChat))
+        || (prefInChat.notifyMode === 'mention_me' && isMeInChat);
+      if (shouldChimeInChat) playNotifyChime(isMeInChat || msgObj.mentionAll);
+      renderAll();
+      return;
+    }
+
+    // 未在当前群底部阅读：按该群的个人通知设置决定是否弹窗
+    var pref = getThreadPref(th.id, uid);
+    var isMentionMe = msgObj.mentions.indexOf(uid) !== -1;
+    var isMentionAll = msgObj.mentionAll;
+    // 直接点名优先，同条消息最多通知一次
+    var notifyType = isMentionMe ? 'mention_me' : (isMentionAll ? 'mention_all' : 'normal');
+    var shouldNotify = false;
+    if (pref.notifyMode === 'all') {
+      shouldNotify = !pref.archived || isMentionMe;
+    } else if (pref.notifyMode === 'mention_me') {
+      shouldNotify = isMentionMe;
+    } else {
+      shouldNotify = false;
+    }
+
+    if (shouldNotify) {
+      var label = notifyType === 'mention_me'
+        ? (senderUser.name + ' @了你')
+        : (notifyType === 'mention_all' ? (senderUser.name + ' @了所有人') : senderUser.name);
+      var summary = msgObj.text.length > 56 ? (msgObj.text.slice(0, 56) + '…') : msgObj.text;
+
+      // 浏览器后台且已授权时发系统桌面通知（与站内通知互斥，不双弹）
+      if (document.hidden && 'Notification' in window && window.Notification.permission === 'granted') {
+        try {
+          var sysNotif = new window.Notification(proj.name + ' · ' + th.name, {
+            body: label + '：' + summary,
+          });
+          sysNotif.onclick = function () {
+            window.focus();
+            jumpToThreadMessage(proj.id, th.id, msgId);
+          };
+          playNotifyChime(notifyType !== 'normal');
+        } catch (e) {
+          pushInAppNotification({
+            projectId: proj.id,
+            threadId: th.id,
+            msgId: msgId,
+            projectName: proj.name,
+            threadName: th.name,
+            sender: senderUser.name,
+            type: notifyType,
+            label: label,
+            summary: summary,
+            time: msgObj.time,
+          });
+        }
+      } else {
+        pushInAppNotification({
+          projectId: proj.id,
+          threadId: th.id,
+          msgId: msgId,
+          projectName: proj.name,
+          threadName: th.name,
+          sender: senderUser.name,
+          type: notifyType,
+          label: label,
+          summary: summary,
+          time: msgObj.time,
+        });
+      }
+    }
+
+    renderAll();
+  }
+
+  function saveCurrentChatDraft() {
+    ensureChatStateMaps();
+    if (!state.activeThreadId) return;
+    var ci = document.getElementById('chatInput');
+    if (ci) {
+      var val = ci.value || '';
+      if (val) state.draftByThread[state.activeThreadId] = val;
+      else delete state.draftByThread[state.activeThreadId];
+    }
+    var box = document.getElementById('chatMessages');
+    if (box) {
+      var atBottom = (box.scrollHeight - box.scrollTop - box.clientHeight) <= 32;
+      state.scrollPosByThread[state.activeThreadId] = { top: box.scrollTop, atBottom: atBottom };
+      chatScrollTopByThread[state.activeThreadId] = box.scrollTop;
+      chatIsAtBottomByThread[state.activeThreadId] = atBottom;
+    }
+  }
+
+  function jumpToThreadMessage(projectId, threadId, msgId) {
+    saveCurrentChatDraft();
+    var pref = getThreadPref(threadId);
+    state.activeView = 'project';
+    state.activeProjectId = projectId;
+    state.activeProjectTab = 'chat';
+    state.activeThreadId = threadId;
+    state.archivedDrawerOpen = !!pref.archived;
+    chatMentionOpen = false;
+    chatCompMenu = null;
+    closeThreadContextMenu();
+
+    if (msgId) {
+      // 精准标记该条目标消息已读，绝不清除中间其他未读消息
+      markSingleMessageRead(threadId, msgId, state.currentUserId);
+      chatHighlightMsgId = msgId;
+      if (chatHighlightTimer) clearTimeout(chatHighlightTimer);
+      chatHighlightTimer = setTimeout(function () {
+        chatHighlightMsgId = null;
+        var el = document.querySelector('[data-msg-id="' + msgId + '"]');
+        if (el) el.classList.remove('is-highlight-pulse');
+      }, 2600);
+      chatPendingScroll = { kind: 'msg', msgId: msgId };
+    } else {
+      chatPendingScroll = { kind: 'bottom' };
+    }
+    renderAll();
+  }
+
+  function closeThreadContextMenu() {
+    threadCtxMenu = null;
+    var el = document.getElementById('threadContextMenu');
+    if (el) {
+      el.classList.add('hidden');
+      el.innerHTML = '';
+    }
+  }
+
+  function openThreadContextMenu(threadId, x, y) {
+    threadCtxMenu = { threadId: threadId, x: x, y: y, subOpen: false };
+    renderThreadContextMenu();
+  }
+
+  function renderThreadContextMenu() {
+    var el = document.getElementById('threadContextMenu');
+    if (!el) return;
+    if (!threadCtxMenu) {
+      el.classList.add('hidden');
+      el.innerHTML = '';
+      return;
+    }
+    var th = state.threads.find(function (t) { return t.id === threadCtxMenu.threadId; });
+    if (!th) {
+      closeThreadContextMenu();
+      return;
+    }
+    var proj = getProjectById(th.projectId);
+    var uid = state.currentUserId;
+    var stats = getThreadUnreadStats(th, uid);
+    var pref = stats.pref;
+    var isGroupLike = th.kind === 'group' || th.kind === 'small_group';
+    var canDel = canDeleteThread(th, proj, uid);
+    var modeLabelMap = { all: '全部消息', mention_me: '仅 @我', mute: '免打扰' };
+
+    var notifySubHtml = isGroupLike
+      ? '<div class="mw-ctx-group-label">消息通知</div>' +
+        '<div class="mw-ctx-seg">' +
+          ['all', 'mention_me', 'mute'].map(function (m) {
+            return '<button type="button" class="mw-ctx-seg-btn' + (pref.notifyMode === m ? ' is-active' : '') + '" data-ctx-notify="' + m + '" data-ctx-thread="' + esc(th.id) + '">' +
+              esc(modeLabelMap[m]) +
+            '</button>';
+          }).join('') +
+        '</div>' +
+        '<div class="mw-ctx-divider"></div>'
+      : '';
+
+    var deleteHtml = '';
+    if (th.kind === 'group') {
+      if (canDel) {
+        deleteHtml = '<button type="button" class="mw-ctx-item is-danger" data-ctx-act="delete" data-ctx-thread="' + esc(th.id) + '"><span>删除群聊</span></button>';
+      } else {
+        deleteHtml = '<button type="button" class="mw-ctx-item is-disabled" disabled title="仅群创建人或项目管理员可删除公开群"><span>删除群聊（需管理员）</span></button>';
+      }
+    } else if (th.kind === 'small_group') {
+      deleteHtml = '<button type="button" class="mw-ctx-item is-danger" data-ctx-act="' + (canDel ? 'delete' : 'leave') + '" data-ctx-thread="' + esc(th.id) + '"><span>' + (canDel ? '删除小群' : '退出小群') + '</span></button>';
+    } else {
+      deleteHtml = '<button type="button" class="mw-ctx-item is-danger" data-ctx-act="delete" data-ctx-thread="' + esc(th.id) + '"><span>删除对话</span></button>';
+    }
+
+    el.innerHTML =
+      (!pref.archived
+        ? '<button type="button" class="mw-ctx-item" data-ctx-act="toggle-pin" data-ctx-thread="' + esc(th.id) + '"><span>' + (pref.pinned ? '取消置顶' : '置顶会话') + '</span></button>'
+        : '') +
+      '<button type="button" class="mw-ctx-item" data-ctx-act="toggle-unread" data-ctx-thread="' + esc(th.id) + '"><span>' + (stats.totalUnread > 0 ? '标为已读' : '标为未读') + '</span></button>' +
+      '<div class="mw-ctx-divider"></div>' +
+      notifySubHtml +
+      '<button type="button" class="mw-ctx-item" data-ctx-act="toggle-archive" data-ctx-thread="' + esc(th.id) + '"><span>' + (pref.archived ? '取消归档' : '归档会话') + '</span></button>' +
+      '<div class="mw-ctx-divider"></div>' +
+      deleteHtml;
+
+    el.classList.remove('hidden');
+    var menuW = 224;
+    var menuH = el.offsetHeight || 260;
+    var left = Math.min(Math.max(10, threadCtxMenu.x), window.innerWidth - menuW - 10);
+    var top = Math.min(Math.max(10, threadCtxMenu.y), window.innerHeight - menuH - 10);
+    el.style.left = left + 'px';
+    el.style.top = top + 'px';
+  }
+
+  function applyChatPostRenderScroll() {
+    ensureChatStateMaps();
+    var box = document.getElementById('chatMessages');
+    if (!box || !state.activeThreadId) return;
+    if (chatPendingScroll) {
+      var pending = chatPendingScroll;
+      chatPendingScroll = null;
+      if (pending.kind === 'msg' && pending.msgId) {
+        var targetEl = box.querySelector('[data-msg-id="' + pending.msgId + '"]');
+        if (targetEl) {
+          targetEl.scrollIntoView({ block: 'center', behavior: 'smooth' });
+          targetEl.classList.add('is-highlight-pulse');
+        }
+      } else if (pending.kind === 'preserve') {
+        box.scrollTop = pending.top;
+      } else if (pending.kind === 'bottom') {
+        box.scrollTop = box.scrollHeight;
+      }
+      var atB = (box.scrollHeight - box.scrollTop - box.clientHeight) <= 32;
+      chatScrollTopByThread[state.activeThreadId] = box.scrollTop;
+      chatIsAtBottomByThread[state.activeThreadId] = atB;
+      state.scrollPosByThread[state.activeThreadId] = { top: box.scrollTop, atBottom: atB };
+      return;
+    }
+    var savedPos = state.scrollPosByThread[state.activeThreadId];
+    if (savedPos && typeof savedPos.top === 'number' && !savedPos.atBottom) {
+      box.scrollTop = savedPos.top;
+    } else if (typeof chatScrollTopByThread[state.activeThreadId] === 'number' && chatIsAtBottomByThread[state.activeThreadId] === false) {
+      box.scrollTop = chatScrollTopByThread[state.activeThreadId];
+    } else {
+      box.scrollTop = box.scrollHeight;
+    }
+  }
+
+  /* ==========================================================================
      总渲染入口
      ========================================================================== */
   function renderAll() {
@@ -575,6 +1275,9 @@
     renderPaneHeader();
     renderMainWorkspace();
     renderModalIfOpen();
+    renderNotifyCards();
+    renderThreadContextMenu();
+    applyChatPostRenderScroll();
     persistState();
     notifyHostState();
   }
@@ -606,10 +1309,12 @@
     if (pList) {
       pList.innerHTML = visProjs.length ? visProjs.map(function (p) {
         var active = state.activeView === 'project' && state.activeProjectId === p.id;
+        var hasChatDot = projectHasChatRedDot(p.id, state.currentUserId);
         return '<button type="button" class="mw-tree-item' + (active ? ' is-active' : '') + '" data-open-project="' + esc(p.id) + '">' +
           '<span class="mw-tree-item-left">' +
             (active ? '<span class="mw-tree-dot"></span>' : '<img src="' + esc(p.icon) + '" class="mw-tree-thumb" alt="" />') +
             '<span class="mw-tree-name">' + esc(p.name) + '</span>' +
+            (hasChatDot ? '<span class="mw-proj-unread-dot" title="有未读群聊消息"></span>' : '') +
           '</span>' +
           '<span class="mw-tree-time">' + esc(p.updatedAt) + '</span>' +
         '</button>';
@@ -667,11 +1372,20 @@
     // 异常与离组演示触发器（统一收敛到演示菜单，不污染正式配置页）
     var demoList = document.getElementById('demoScenarioList');
     if (demoList) {
+      ensureChatStateMaps();
       var suHost = getHost('h-su-mac');
       var suOnline = suHost && suHost.status === 'online';
       var launchProj = getProjectById('p-launch');
       var suInLaunch = launchProj && launchProj.members.some(function (m) { return m.userId === 'u-su'; });
+      var notifPerm = ('Notification' in window) ? window.Notification.permission : 'unsupported';
+      var permLabel = notifPerm === 'granted' ? '已授权后台桌面通知' : (notifPerm === 'denied' ? '桌面通知已被拦截' : '授权后台桌面通知');
       demoList.innerHTML =
+        '<button type="button" class="mw-pop-item" data-demo-chat="normal"><span>模拟群聊新消息（普通/合并）</span></button>' +
+        '<button type="button" class="mw-pop-item" data-demo-chat="mention-me"><span>模拟群聊 @我 + @所有人</span></button>' +
+        '<button type="button" class="mw-pop-item" data-demo-chat="mention-all"><span>模拟群聊 @所有人 广播</span></button>' +
+        '<button type="button" class="mw-pop-item" data-toggle-chat-sound="1"><span>通知提示音：' + (state.chatSoundEnabled ? '已开启' : '已静音') + '</span></button>' +
+        '<button type="button" class="mw-pop-item" id="demoReqDesktopNotifBtn"><span>' + permLabel + '</span></button>' +
+        '<div class="mw-pop-divider"></div>' +
         '<button type="button" class="mw-pop-item" data-demo-toggle-host="h-su-mac">' +
           '<span>' + (suOnline ? '模拟苏晚本机离线' : '恢复苏晚本机在线') + '</span>' +
         '</button>' +
@@ -1446,8 +2160,9 @@
     var projTasks = state.tasks.filter(function (t) { return t.projectId === proj.id && t.status !== 'canceled'; });
     var projAssets = state.assets.filter(function (a) { return a.projectId === proj.id; });
 
+    var chatUnreadCnt = getProjectChatUnreadCount(proj.id, state.currentUserId);
     var tabs = [
-      { id: 'chat', label: '会话', annot: 'chat' },
+      { id: 'chat', label: '会话', unreadCount: chatUnreadCnt, annot: 'chat' },
       { id: 'tasks', label: '任务', count: projTasks.length, annot: 'tasks' },
       { id: 'assets', label: '资产', count: projAssets.length },
       { id: 'activity', label: '动态', annot: 'activity' },
@@ -1455,8 +2170,12 @@
 
     var tabBtns = tabs.map(function (tb) {
       var active = state.activeProjectTab === tb.id;
+      var unreadBadge = tb.unreadCount > 0
+        ? '<span class="mw-tab-unread-pill" title="有 ' + tb.unreadCount + ' 条未读会话消息">' + (tb.unreadCount > 99 ? '99+' : tb.unreadCount) + '</span>'
+        : '';
       return '<button type="button" class="mw-tab-btn' + (active ? ' is-active' : '') + '" data-project-tab="' + esc(tb.id) + '">' +
-        '<span>' + esc(tb.label) + '</span>' +
+        '<span class="mw-tab-label-wrap">' + esc(tb.label) + '</span>' +
+        unreadBadge +
         (tb.count != null ? '<span class="mw-tab-count">' + tb.count + '</span>' : '') +
         (tb.annot ? annotPinHtml(tb.annot) : '') +
       '</button>';
@@ -1543,48 +2262,185 @@
     '</aside>';
   }
 
-  /* ---------- 项目子视图 A：会话（群聊全员可见 + 1v1 项目助手仅本人 + 新建会话） ---------- */
+  /* ---------- 项目子视图 A：会话（公开群 + 多人小群 + 项目助手 + 置顶折叠 + 归档箱 + 右键菜单 + 未读定位） ---------- */
   function getVisibleThreads(proj, uid) {
-    var groups = state.threads.filter(function (th) {
-      return th.projectId === proj.id && th.kind === 'group';
+    var all = state.threads.filter(function (th) {
+      return isThreadVisibleToUser(th, proj, uid);
     });
-    var assistants = state.threads.filter(function (th) {
-      return th.projectId === proj.id && th.kind === 'assistant' && (!th.ownerId || th.ownerId === uid);
+    var archived = [];
+    var pinned = [];
+    var smallAndPrivate = [];
+    var groups = [];
+    all.forEach(function (th) {
+      var pref = getThreadPref(th.id, uid);
+      if (pref.archived) {
+        archived.push(th);
+      } else if (pref.pinned) {
+        pinned.push(th);
+      } else if (th.kind === 'group') {
+        groups.push(th);
+      } else {
+        smallAndPrivate.push(th);
+      }
     });
-    return { groups: groups, assistants: assistants, all: groups.concat(assistants) };
+    return {
+      all: all,
+      archived: archived,
+      pinned: pinned,
+      smallAndPrivate: smallAndPrivate,
+      groups: groups,
+    };
   }
 
   function renderProjectChatHtml(proj) {
+    ensureChatStateMaps();
     var uid = state.currentUserId;
     var vis = getVisibleThreads(proj, uid);
     var threads = vis.all;
     if (!threads.some(function (th) { return th.id === state.activeThreadId; })) {
-      // 优先选中本人的项目助手，若无则选首个公开群聊
-      state.activeThreadId = (vis.assistants[0] && vis.assistants[0].id) || (vis.groups[0] && vis.groups[0].id) || null;
+      var fallback = vis.pinned[0] || vis.groups[0] || vis.smallAndPrivate[0] || vis.archived[0] || null;
+      state.activeThreadId = fallback ? fallback.id : null;
     }
-    var active = threads.find(function (th) { return th.id === state.activeThreadId; }) || threads[0];
+    var active = threads.find(function (th) { return th.id === state.activeThreadId; }) || null;
+    var muteSvg = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" class="mw-mute-icon" aria-label="免打扰"><path d="M6.4 3.2A3.6 3.6 0 0 1 11.6 6.4v2.3l1.1 1.6H11"/><path d="M4.4 6.4v2.3l-1.1 1.6h5.5"/><path d="M6.5 12.2a1.7 1.7 0 0 0 3 0"/><path d="M2.4 2.4l11.2 11.2"/></svg>';
 
-    function renderThreadBtn(th) {
+    function renderThreadBtn(th, isPinnedRow) {
       var isAct = active && th.id === active.id;
-      var av = th.kind === 'assistant'
-        ? '<img src="./assets/brand/ai-message-avatar.png" alt="" />'
-        : '群';
-      var subText = th.kind === 'group' ? ('全员可见 · ' + proj.members.length + ' 人') : (th.sub || '仅本人可见');
-      return '<button type="button" class="mw-thread-item' + (isAct ? ' is-active' : '') + '" data-select-thread="' + esc(th.id) + '">' +
-        '<span class="mw-thread-avatar">' + av + '</span>' +
-        '<span class="mw-thread-meta">' +
-          '<div class="mw-thread-name">' + esc(th.name) + '</div>' +
-          '<div class="mw-thread-sub">' + esc(subText) + '</div>' +
-        '</span>' +
-      '</button>';
+      var stats = getThreadUnreadStats(th, uid);
+      var pref = stats.pref;
+      var av = '';
+      var avCls = 'mw-thread-avatar';
+      if (th.kind === 'assistant') {
+        av = '<img src="./assets/brand/ai-message-avatar.png" alt="" />';
+      } else if (th.kind === 'small_group') {
+        av = '小';
+        avCls += ' is-small';
+      } else {
+        av = '群';
+      }
+
+      var lastMsg = th.messages && th.messages.length ? th.messages[th.messages.length - 1] : null;
+      var lastPreview = '';
+      if (lastMsg) {
+        lastPreview = (lastMsg.senderKind === 'system' ? '' : (lastMsg.sender + ': ')) + lastMsg.text;
+      } else {
+        lastPreview = th.sub || '';
+      }
+
+      var draftTxt = (!isAct && state.draftByThread && state.draftByThread[th.id]) ? state.draftByThread[th.id] : '';
+      var prefixHtml = '';
+      if (stats.mentionMeIds.length > 0) {
+        prefixHtml = '<span class="mw-mention-tag is-me" data-jump-mention="me" data-thread-id="' + esc(th.id) + '" title="点击定位最早 @我 原文">[有人@我]</span> ';
+      } else if (stats.mentionAllIds.length > 0) {
+        prefixHtml = '<span class="mw-mention-tag is-all" data-jump-mention="all" data-thread-id="' + esc(th.id) + '" title="点击定位最早 @所有人 原文">[@所有人]</span> ';
+      } else if (draftTxt) {
+        prefixHtml = '<span class="mw-draft-tag">[草稿]</span> ';
+        lastPreview = draftTxt;
+      }
+
+      var rightBadgeHtml = '';
+      if (pref.notifyMode === 'mute') {
+        rightBadgeHtml = '<span class="mw-thread-right">' +
+          muteSvg +
+          (stats.totalUnread > 0 ? '<span class="mw-unread-pill is-muted">' + esc(stats.displayCount) + '</span>' : '') +
+        '</span>';
+      } else if (stats.totalUnread > 0) {
+        var modeTip = pref.notifyMode === 'mention_me' ? ' title="仅 @我 提醒（保留全部未读计数）"' : '';
+        rightBadgeHtml = '<span class="mw-thread-right"' + modeTip + '>' +
+          (pref.notifyMode === 'mention_me' ? '<span class="mw-mode-at-dot" title="仅 @我 提醒">@</span>' : '') +
+          '<span class="mw-unread-pill' + (pref.notifyMode === 'mention_me' && stats.mentionMeIds.length === 0 ? ' is-soft' : '') + '">' + esc(stats.displayCount) + '</span>' +
+        '</span>';
+      } else if (pref.notifyMode === 'mention_me') {
+        rightBadgeHtml = '<span class="mw-thread-right"><span class="mw-mode-at-dot" title="仅 @我 提醒">@</span></span>';
+      }
+
+      return '<div class="mw-thread-item-wrap' + (isAct ? ' is-active' : '') + (isPinnedRow ? ' is-pinned' : '') + '">' +
+        '<button type="button" class="mw-thread-item' + (isAct ? ' is-active' : '') + '" data-select-thread="' + esc(th.id) + '" title="右键可置顶、归档、设置免打扰或删除">' +
+          '<span class="' + avCls + '">' + av + '</span>' +
+          '<span class="mw-thread-meta">' +
+            '<div class="mw-thread-top-row">' +
+              '<span class="mw-thread-name">' + esc(th.name) + '</span>' +
+              rightBadgeHtml +
+            '</div>' +
+            '<div class="mw-thread-sub">' + prefixHtml + '<span>' + esc(lastPreview) + '</span></div>' +
+          '</span>' +
+        '</button>' +
+      '</div>';
     }
 
-    var threadListHtml =
-      '<button type="button" class="mw-thread-new-btn" id="newThreadBtn" data-open-modal="create-thread">+ 新建会话</button>' +
-      '<div class="mw-thread-sec-title"><span>项目群聊 · 全员可见</span><span>' + vis.groups.length + '</span></div>' +
-      (vis.groups.length ? vis.groups.map(renderThreadBtn).join('') : '<div class="mw-thread-empty-hint">暂无项目群聊</div>') +
-      '<div class="mw-thread-sec-title" style="margin-top:6px"><span>我的项目助手 · 仅本人</span><span>' + vis.assistants.length + '</span></div>' +
-      (vis.assistants.length ? vis.assistants.map(renderThreadBtn).join('') : '<div class="mw-thread-empty-hint">点上方「+ 新建会话」开启</div>');
+    var threadListHtml = '';
+    if (state.archivedDrawerOpen) {
+      threadListHtml =
+        '<div class="mw-archive-drawer-head">' +
+          '<button type="button" class="mw-archive-back-btn" id="closeArchivedDrawerBtn">← 返回</button>' +
+          '<span class="mw-archive-drawer-title">归档会话 (' + vis.archived.length + ')</span>' +
+        '</div>' +
+        (vis.archived.length
+          ? vis.archived.map(function (th) { return renderThreadBtn(th, false); }).join('')
+          : '<div class="mw-thread-empty-hint">暂无已归档会话</div>');
+    } else {
+      var archiveEntryHtml = '';
+      if (vis.archived.length > 0) {
+        var archUnread = 0;
+        var archHasMentionMe = false;
+        vis.archived.forEach(function (th) {
+          var st = getThreadUnreadStats(th, uid);
+          archUnread += st.totalUnread;
+          if (st.mentionMeIds.length > 0) archHasMentionMe = true;
+        });
+        archiveEntryHtml =
+          '<button type="button" class="mw-archive-entry" id="openArchivedDrawerBtn">' +
+            '<span class="mw-archive-icon">📦</span>' +
+            '<span class="mw-archive-meta">' +
+              '<span class="mw-archive-title">归档会话</span>' +
+              '<span class="mw-archive-sub">' + vis.archived.length + ' 个已归档群聊</span>' +
+            '</span>' +
+            (archHasMentionMe
+              ? '<span class="mw-unread-pill" style="margin-right:4px">@</span>'
+              : (archUnread > 0 ? '<span class="mw-unread-pill is-muted" style="margin-right:4px">' + (archUnread > 99 ? '99+' : archUnread) + '</span>' : '')) +
+            '<span class="mw-archive-arrow">›</span>' +
+          '</button>';
+      }
+
+      var pinnedHtml = '';
+      if (vis.pinned.length > 0) {
+        var isPinnedCollapsed = !!state.pinnedCollapsedByUser[uid];
+        var pinnedUnreadSum = 0;
+        var pinnedHasMe = false;
+        vis.pinned.forEach(function (th) {
+          var st = getThreadUnreadStats(th, uid);
+          if (st.pref.notifyMode !== 'mute') pinnedUnreadSum += st.totalUnread;
+          if (st.mentionMeIds.length > 0) pinnedHasMe = true;
+        });
+        pinnedHtml =
+          '<div class="mw-pinned-section">' +
+            '<div class="mw-thread-sec-title is-pinned-head">' +
+              '<span>📌 置顶会话 · ' + vis.pinned.length + '</span>' +
+              '<button type="button" class="mw-pinned-toggle-btn" id="togglePinnedThreadsBtn">' +
+                (isPinnedCollapsed ? '展开 ▾' : '收起 ▴') +
+              '</button>' +
+            '</div>' +
+            (isPinnedCollapsed
+              ? '<button type="button" class="mw-pinned-collapsed-bar" id="expandPinnedThreadsBar">' +
+                  '<span>已折叠 ' + vis.pinned.length + ' 个置顶会话</span>' +
+                  '<span class="mw-thread-right">' +
+                    (pinnedHasMe ? '<span class="mw-mention-tag is-me" style="font-size:11px">[有人@我]</span>' : '') +
+                    (pinnedUnreadSum > 0 ? '<span class="mw-unread-pill">' + (pinnedUnreadSum > 99 ? '99+' : pinnedUnreadSum) + '</span>' : '') +
+                  '</span>' +
+                '</button>'
+              : vis.pinned.map(function (th) { return renderThreadBtn(th, true); }).join('')) +
+          '</div>';
+      }
+
+      threadListHtml =
+        '<button type="button" class="mw-thread-new-btn" id="newThreadBtn" data-open-modal="create-thread">+ 新建会话</button>' +
+        archiveEntryHtml +
+        pinnedHtml +
+        '<div class="mw-thread-sec-title"><span>私聊与小群</span><span>' + vis.smallAndPrivate.length + '</span></div>' +
+        (vis.smallAndPrivate.length ? vis.smallAndPrivate.map(function (th) { return renderThreadBtn(th, false); }).join('') : '<div class="mw-thread-empty-hint">暂无私聊与小群</div>') +
+        '<div class="mw-thread-sec-title" style="margin-top:6px"><span>项目公开群聊</span><span>' + vis.groups.length + '</span></div>' +
+        (vis.groups.length ? vis.groups.map(function (th) { return renderThreadBtn(th, false); }).join('') : '<div class="mw-thread-empty-hint">暂无项目公开群聊</div>');
+    }
 
     if (!active) {
       return '<div class="mw-chat-layout">' +
@@ -1592,10 +2448,13 @@
         '<div class="mw-chat-main"><div class="mw-empty-state"><img src="./assets/project/noData.png" alt="" /><span>暂无会话，点击左侧「+ 新建会话」开始</span></div></div>' +
       '</div>';
     }
+    var activeStats = getThreadUnreadStats(active, uid);
+    var unreadSet = {};
+    getUnreadMsgIds(active.id, uid).forEach(function (id) { unreadSet[id] = true; });
     var msgsHtml = active.messages.map(function (m) {
       // 系统提示改用居中轻量提醒条，不顶机器人头像
       if (m.senderKind === 'system') {
-        return '<div class="mw-msg-system-bar' + (m.isDanger ? ' is-danger' : '') + '">' +
+        return '<div class="mw-msg-system-bar' + (m.isDanger ? ' is-danger' : '') + '" data-msg-id="' + esc(m.id) + '">' +
           '<span>⚠</span>' +
           '<div><strong>' + esc(m.text) + '</strong>' + (m.detail ? '<div style="margin-top:2px;font-size:12px">' + esc(m.detail) + '</div>' : '') + '</div>' +
         '</div>';
@@ -1603,7 +2462,9 @@
 
       var isMe = m.senderId && m.senderId === uid;
       var isAiMsg = m.senderKind === 'assistant' || m.senderKind === 'expert' || !!m.isAi;
-      var cls = 'mw-msg-row' + (isMe ? ' is-me' : '') + (isAiMsg ? ' is-ai' : '');
+      var isUnread = !!unreadSet[m.id];
+      var isHl = chatHighlightMsgId === m.id;
+      var cls = 'mw-msg-row' + (isMe ? ' is-me' : '') + (isAiMsg ? ' is-ai' : '') + (isHl ? ' is-highlight-pulse' : '');
 
       var avatarHtml = '';
       if (m.senderKind === 'expert' && m.expertAvatar) {
@@ -1660,12 +2521,13 @@
         }
       }
 
+      var unreadTagHtml = isUnread ? '<span class="mw-msg-unread-tag">未读</span>' : '';
       var hideMeSender = active.kind === 'assistant' && isMe;
       var senderRow = hideMeSender
         ? '<div class="mw-msg-sender"><span>' + esc(m.time) + '</span></div>'
-        : '<div class="mw-msg-sender"><span>' + esc(m.sender) + '</span><span>' + esc(m.time) + '</span></div>';
+        : '<div class="mw-msg-sender"><span>' + esc(m.sender) + '</span><span>' + esc(m.time) + '</span>' + unreadTagHtml + '</div>';
 
-      return '<div class="' + cls + '">' +
+      return '<div class="' + cls + '" data-msg-id="' + esc(m.id) + '">' +
         avatarHtml +
         '<div class="mw-msg-body">' +
           senderRow +
@@ -1691,27 +2553,68 @@
           ? [{ key: 'my-expert', label: '@' + myFirstExpert.baseName + ' 拟定 3 条发布会主标题' }]
           : [{ key: 'progress', label: '汇总当前群聊待跟进事项' }]);
 
-    // 群聊顶栏右侧头像叠排（项目全员共享）
+    // 群聊顶栏右侧：成员叠排（保持简洁，不放多余状态标）
     var headRight = '';
-    if (active.kind === 'group') {
-      var stacks = proj.members.map(function (m) {
-        var u = getUser(m.userId);
+    if (active.kind === 'group' || active.kind === 'small_group') {
+      var memberIds = active.kind === 'group' ? proj.members.map(function (m) { return m.userId; }) : (active.members || []);
+      var stacks = memberIds.map(function (mId) {
+        var u = getUser(mId);
         return '<span class="mw-avatar-20 ' + esc(u.color || 'is-blue') + '" title="' + esc(u.name) + '">' + esc(u.name.slice(0, 1)) + '</span>';
       }).join('');
-      headRight = '<div class="mw-avatar-stack"><span class="mw-avatar-stack-circles">' + stacks + '</span><span style="font-size:12px;color:#7c8085">全员可见 · ' + proj.members.length + ' 人</span></div>';
+      var scopeTxt = active.kind === 'group'
+        ? ('全员可见 · ' + memberIds.length + ' 人 · ' + active.messages.length + ' 条')
+        : ('小群 · ' + memberIds.length + ' 人 · ' + active.messages.length + ' 条');
+      headRight =
+        '<div class="mw-chat-head-right">' +
+          '<div class="mw-avatar-stack"><span class="mw-avatar-stack-circles">' + stacks + '</span><span style="font-size:12px;color:#7c8085">' + scopeTxt + '</span></div>' +
+        '</div>';
     } else {
-      headRight = '<span class="mw-tag">仅本人可见</span>';
+      headRight =
+        '<div class="mw-chat-head-right">' +
+          '<span class="mw-tag">仅本人可见</span>' +
+        '</div>';
     }
 
-    // @ 上浮选择浮层（成员 / 我的专家 / 同事专家[置灰不可选] / 项目资产文件）
+    // 底部居中悬浮指引胶囊（不占顶部空间：@我 / @所有人 定位 + 下方有 N 条新消息）
+    var belowCount = chatBelowNewCountByThread[active.id] || 0;
+    var bottomPills = [];
+    if (activeStats.mentionMeIds.length > 0) {
+      bottomPills.push(
+        '<button type="button" class="mw-below-new-pill is-mention-me" data-jump-next-mention="me" data-thread-id="' + esc(active.id) + '" title="点击定位最早 @我 原文，不清除中间未读">' +
+          '<span>⌄ 有人@我（' + activeStats.mentionMeIds.length + ' 条）</span>' +
+        '</button>'
+      );
+    } else if (activeStats.mentionAllIds.length > 0) {
+      bottomPills.push(
+        '<button type="button" class="mw-below-new-pill is-mention-all" data-jump-next-mention="all" data-thread-id="' + esc(active.id) + '" title="点击定位 @所有人 原文">' +
+          '<span>⌄ @所有人（' + activeStats.mentionAllIds.length + ' 条）</span>' +
+        '</button>'
+      );
+    }
+    if (belowCount > 0) {
+      bottomPills.push(
+        '<button type="button" class="mw-below-new-pill" id="scrollToLatestBtn" data-thread-id="' + esc(active.id) + '">⌄ 下方有 ' + belowCount + ' 条新消息</button>'
+      );
+    }
+    var belowPillHtml = bottomPills.length
+      ? '<div class="mw-chat-bottom-pills">' + bottomPills.join('') + '</div>'
+      : '';
+
+    // @ 上浮选择浮层（群聊新增 @所有人 + 成员 / 我的专家 / 同事专家[置灰不可选] / 项目资产文件）
     var mentionPopHtml = '';
     if (chatMentionOpen) {
       var projAssets = state.assets.filter(function (a) { return a.projectId === proj.id; });
       var colExperts = state.experts.filter(function (e) {
         return e.ownerId !== uid && proj.members.some(function (m) { return m.userId === e.ownerId; });
       });
+      var mentionAllRow = (active.kind === 'group' || active.kind === 'small_group')
+        ? '<button type="button" class="mw-mention-item" data-insert-mention="@所有人 ">' +
+            '<span class="mw-avatar-20 is-orange">全</span><span>所有人</span><span style="margin-left:auto;font-size:11px;color:#aaaeb2">全员广播</span>' +
+          '</button>'
+        : '';
       mentionPopHtml = '<div class="mw-mention-popover" id="chatMentionPopover">' +
         '<div class="mw-mention-group">项目成员</div>' +
+        mentionAllRow +
         proj.members.filter(function (m) { return m.userId !== uid; }).map(function (m) {
           var u = getUser(m.userId);
           return '<button type="button" class="mw-mention-item" data-insert-mention="@' + esc(u.name) + ' ">' +
@@ -1769,6 +2672,7 @@
 
     var pSkillCnt = (proj.skillIds || []).length;
     var pToolCnt = (proj.toolIds || []).length;
+    var savedDraft = (state.draftByThread && state.draftByThread[active.id]) || '';
 
     return '<div class="mw-chat-layout">' +
       '<div class="mw-thread-list">' + threadListHtml + '</div>' +
@@ -1777,7 +2681,10 @@
           '<span class="mw-chat-head-title">' + esc(active.name) + '</span>' +
           headRight +
         '</div>' +
-        '<div class="mw-chat-messages" id="chatMessages">' + msgsHtml + '</div>' +
+        '<div class="mw-chat-messages-wrap">' +
+          '<div class="mw-chat-messages" id="chatMessages">' + msgsHtml + '</div>' +
+          belowPillHtml +
+        '</div>' +
         '<div class="mw-composer-wrap">' +
           mentionPopHtml +
           compPopHtml +
@@ -1787,7 +2694,7 @@
             }).join('') +
           '</div>' +
           '<div class="mw-composer-box">' +
-            '<textarea id="chatInput" class="mw-composer-input" rows="2" placeholder="输入消息，键入 @ 选择同事、我的专家或引用项目文件..."></textarea>' +
+            '<textarea id="chatInput" class="mw-composer-input" rows="2" placeholder="输入消息，键入 @ 选择同事、所有人、我的专家或引用项目文件...">' + esc(savedDraft) + '</textarea>' +
             '<div class="mw-composer-bar">' +
               '<div class="mw-composer-pills">' +
                 '<button type="button" class="mw-comp-pill" id="chatMentionTriggerBtn" title="引用成员、专家或项目文件">' +
@@ -2462,6 +3369,7 @@
     else if (modalState.kind === 'add-custom-acp') html = buildAddCustomAcpModal();
     else if (modalState.kind === 'create-squad' || modalState.kind === 'edit-squad') html = buildSquadModal();
     else if (modalState.kind === 'create-thread') html = buildCreateThreadModal();
+    else if (modalState.kind === 'confirm-delete-thread') html = buildConfirmDeleteThreadModal(modalState.threadId, modalState.act);
 
     bd.innerHTML = html;
     bd.classList.remove('hidden');
@@ -3405,34 +4313,80 @@
     '</div>';
   }
 
-  /* 弹窗 14：新建项目会话（项目公开群聊 vs 仅本人可见的项目助手） */
+  /* 弹窗 14：新建项目会话（项目公开群聊 / 多人小群 / 项目助手） */
   function buildCreateThreadModal() {
     var mode = modalState.threadKind || 'group';
     var nameVal = modalState.threadName || '';
     var proj = getProject(state.activeProjectId);
     var memCount = proj ? proj.members.length : 0;
+    var pickedIds = Array.isArray(modalState.smallMemberIds) ? modalState.smallMemberIds : (proj ? proj.members.filter(function (m) { return m.userId !== state.currentUserId; }).slice(0, 2).map(function (m) { return m.userId; }) : []);
+    var smallPickHtml = mode === 'small_group' && proj
+      ? '<div class="mw-form-row">' +
+          '<div class="mw-form-label"><span>选择小群成员（仅选定成员可见）</span></div>' +
+          '<div class="mw-small-member-grid">' +
+            proj.members.filter(function (m) { return m.userId !== state.currentUserId; }).map(function (m) {
+              var u = getUser(m.userId);
+              var checked = pickedIds.indexOf(u.id) !== -1;
+              return '<label class="mw-small-member-chip' + (checked ? ' is-checked' : '') + '">' +
+                '<input type="checkbox" data-small-pick-member="' + esc(u.id) + '"' + (checked ? ' checked' : '') + ' />' +
+                '<span class="mw-avatar-20 ' + esc(u.color || 'is-blue') + '">' + esc(u.name.slice(0, 1)) + '</span>' +
+                '<span>' + esc(u.name) + '</span>' +
+              '</label>';
+            }).join('') +
+          '</div>' +
+        '</div>'
+      : '';
+
     return '<div class="mw-modal w-md">' +
       '<div class="mw-modal-head"><h3 class="mw-modal-title">新建项目会话</h3><button type="button" class="mw-modal-close" data-close-modal>×</button></div>' +
       '<div class="mw-modal-body">' +
         '<div class="mw-form-row">' +
           '<div class="mw-form-label"><span>选择会话类型</span></div>' +
-          '<div class="mw-thread-mode-grid">' +
+          '<div class="mw-thread-mode-grid is-three">' +
             '<button type="button" class="mw-thread-mode-card' + (mode === 'group' ? ' is-selected' : '') + '" data-pick-thread-kind="group">' +
-              '<strong>项目群聊（全员可见）</strong>' +
-              '<span>本项目全部 ' + memCount + ' 名成员共享可见并可参与协作讨论</span>' +
+              '<strong>项目公开群聊</strong>' +
+              '<span>全部 ' + memCount + ' 名成员可见并参与</span>' +
+            '</button>' +
+            '<button type="button" class="mw-thread-mode-card' + (mode === 'small_group' ? ' is-selected' : '') + '" data-pick-thread-kind="small_group">' +
+              '<strong>多人小群</strong>' +
+              '<span>仅邀请的同事可见，轻快小范围对齐</span>' +
             '</button>' +
             '<button type="button" class="mw-thread-mode-card' + (mode === 'assistant' ? ' is-selected' : '') + '" data-pick-thread-kind="assistant">' +
-              '<strong>项目助手（仅本人可见）</strong>' +
-              '<span>私下查进度、试拆任务，随时可 @同事 升级为公开群聊</span>' +
+              '<strong>项目助手</strong>' +
+              '<span>仅本人可见，查进度拆任务随时拉群</span>' +
             '</button>' +
           '</div>' +
         '</div>' +
+        smallPickHtml +
         '<div class="mw-form-row" style="margin-bottom:0">' +
-          '<div class="mw-form-label"><span>' + (mode === 'group' ? '群聊主题名称' : '对话标题（可选）') + '</span></div>' +
-          '<input type="text" class="mw-input" id="ntThreadNameInput" style="width:100%" value="' + esc(nameVal) + '" placeholder="' + (mode === 'group' ? '例如：上线前联调与风险对齐群' : '例如：项目助手（风险排查）') + '" />' +
+          '<div class="mw-form-label"><span>' + (mode === 'group' ? '群聊主题名称' : (mode === 'small_group' ? '小群名称（可选，默认按成员自动命名）' : '对话标题（可选）')) + '</span></div>' +
+          '<input type="text" class="mw-input" id="ntThreadNameInput" style="width:100%" value="' + esc(nameVal) + '" placeholder="' + (mode === 'group' ? '例如：上线前联调与风险对齐群' : (mode === 'small_group' ? '例如：主视觉细节核对小群' : '例如：项目助手（风险排查）')) + '" />' +
         '</div>' +
       '</div>' +
       '<div class="mw-modal-foot"><button type="button" class="mw-btn" data-close-modal>取消</button><button type="button" class="mw-btn mw-btn-primary" id="submitNewThreadBtn">创建会话</button></div>' +
+    '</div>';
+  }
+
+  /* 弹窗 15：删除群聊 / 退出小群二次确认（#T-166） */
+  function buildConfirmDeleteThreadModal(threadId, act) {
+    var th = state.threads.find(function (t) { return t.id === threadId; });
+    if (!th) return '';
+    var isLeave = act === 'leave';
+    var title = isLeave ? '退出小群' : (th.kind === 'assistant' ? '删除项目助手对话' : '删除群聊');
+    var desc = isLeave
+      ? '退出「' + th.name + '」后，你将不再接收该小群消息且无法查看后续记录。'
+      : (th.kind === 'group'
+          ? '删除公开群「' + th.name + '」后，群内历史消息将对全部成员移除，并同步清理未读与通知；已转出的项目任务与已同步到任务的定稿不受影响。'
+          : '删除「' + th.name + '」后，当前会话记录将被移除且无法恢复。');
+    return '<div class="mw-modal w-sm">' +
+      '<div class="mw-modal-head"><h3 class="mw-modal-title">' + esc(title) + '</h3><button type="button" class="mw-modal-close" data-close-modal>×</button></div>' +
+      '<div class="mw-modal-body">' +
+        '<p style="margin:0;font-size:13px;line-height:1.6;color:#383c40">' + esc(desc) + '</p>' +
+      '</div>' +
+      '<div class="mw-modal-foot">' +
+        '<button type="button" class="mw-btn" data-close-modal>取消</button>' +
+        '<button type="button" class="mw-btn mw-btn-danger" id="confirmDeleteThreadBtn" data-thread-id="' + esc(th.id) + '" data-del-act="' + esc(act || 'delete') + '">' + (isLeave ? '确认退出' : '确认删除') + '</button>' +
+      '</div>' +
     '</div>';
   }
 
@@ -3605,10 +4559,34 @@
 
     if (!text) return;
     if (input) input.value = '';
+    ensureChatStateMaps();
+    delete state.draftByThread[active.id];
     chatMentionOpen = false;
     chatCompMenu = null;
 
-    active.messages.push({ id: 'm-' + (++nextId), sender: me.name, senderId: me.id, time: nowTime(), text: text });
+    var sentMentionAll = text.indexOf('@所有人') !== -1;
+    var sentMentions = [];
+    proj.members.forEach(function (m) {
+      if (m.userId === me.id) return;
+      var u = getUser(m.userId);
+      if (u && text.indexOf('@' + u.name) !== -1) sentMentions.push(u.id);
+    });
+    var sentMsgId = 'm-' + (++nextId);
+    active.messages.push({
+      id: sentMsgId,
+      sender: me.name,
+      senderId: me.id,
+      time: nowTime(),
+      text: text,
+      mentions: sentMentions,
+      mentionAll: sentMentionAll,
+    });
+    if (active.kind === 'group' || active.kind === 'small_group') {
+      (active.members || []).forEach(function (rId) {
+        if (rId !== me.id) addUnreadMsgId(active.id, sentMsgId, rId);
+      });
+    }
+    chatPendingScroll = { kind: 'bottom' };
 
     if (active.kind === 'assistant') {
       if (text.indexOf('进展') !== -1 || text.indexOf('进度') !== -1) {
@@ -3733,6 +4711,244 @@
     if (expertDropdownKey && !target.closest('.mw-dd-wrap')) {
       expertDropdownKey = null;
       renderMainWorkspace();
+    }
+    if (threadCtxMenu && !target.closest('#threadContextMenu') && !target.closest('[data-open-thread-ctx]')) {
+      closeThreadContextMenu();
+    }
+
+    // 右上角通知卡片交互（关闭 / 收起展开 / 切换声音 / 点击查看原文）
+    if (target.closest('[data-toggle-notify-collapse]')) {
+      ev.stopPropagation();
+      stopNotifyAutoCollapse();
+      notifyCollapsed = !notifyCollapsed;
+      renderNotifyCards();
+      return;
+    }
+    var closeNc = target.closest('[data-notify-close]');
+    if (closeNc) {
+      ev.stopPropagation();
+      dismissNotifyCard(closeNc.getAttribute('data-notify-close'));
+      return;
+    }
+    if (target.closest('[data-toggle-chat-sound]')) {
+      ev.stopPropagation();
+      ensureChatStateMaps();
+      state.chatSoundEnabled = !state.chatSoundEnabled;
+      if (state.chatSoundEnabled) playNotifyChime(false);
+      renderNotifyCards();
+      renderSidebar();
+      showToast(state.chatSoundEnabled ? '已开启新消息提示音' : '已静音新消息提示音');
+      return;
+    }
+    var openNc = target.closest('[data-notify-open]');
+    if (openNc) {
+      var cardObj = notifyCards.find(function (c) { return c.id === openNc.getAttribute('data-notify-open'); });
+      if (cardObj) {
+        dismissNotifyCard(cardObj.id);
+        jumpToThreadMessage(cardObj.projectId, cardObj.threadId, cardObj.msgId);
+      }
+      return;
+    }
+
+    // 演示菜单：模拟群聊新消息 / @我+@所有人 / @所有人 / 申请后台桌面通知授权
+    var demoChatBtn = target.closest('[data-demo-chat]');
+    if (demoChatBtn) {
+      var dType = demoChatBtn.getAttribute('data-demo-chat');
+      accountPopoverOpen = false;
+      renderSidebar();
+      var uidNow = state.currentUserId;
+      var curUserName = currentUser().name;
+      var senderId = uidNow === 'u-lin' ? 'u-chen' : 'u-lin';
+      // 优先选择非当前打开且非静音的群聊，确保随时能直观看到右上角站内通知卡片
+      var candidate = state.threads.find(function (t) {
+        return (t.kind === 'group' || t.kind === 'small_group')
+          && t.id !== state.activeThreadId
+          && t.members && t.members.indexOf(uidNow) !== -1
+          && getThreadPref(t.id, uidNow).notifyMode === 'all'
+          && !getThreadPref(t.id, uidNow).archived;
+      }) || state.threads.find(function (t) {
+        return (t.kind === 'group' || t.kind === 'small_group') && t.members && t.members.indexOf(uidNow) !== -1;
+      });
+      if (!candidate) return;
+      if (dType === 'normal') {
+        var samples = [
+          '我把发布会暖场视频的字幕校对完了，稍后传到共享资料。',
+          '官网首屏按钮的蓝白对比度又微调了一档，投屏更清晰。',
+          '媒体签到表已经同步给会务组了，目前确认出席 24 家。',
+        ];
+        receiveIncomingGroupMessage({
+          threadId: candidate.id,
+          senderId: senderId,
+          text: samples[nextId % samples.length],
+        });
+      } else if (dType === 'mention-me') {
+        receiveIncomingGroupMessage({
+          threadId: candidate.id,
+          senderId: senderId,
+          mentions: [uidNow],
+          mentionAll: true,
+          text: '@' + curUserName + ' @所有人 刚补充了竞品 B 最新阶梯报价，请确认是否直接写入最终发布会稿？',
+        });
+      } else if (dType === 'mention-all') {
+        receiveIncomingGroupMessage({
+          threadId: candidate.id,
+          senderId: senderId,
+          mentionAll: true,
+          text: '@所有人 今晚 19:00 进行发布会全链路彩排，请提前 10 分钟进会议室。',
+        });
+      }
+      return;
+    }
+    if (target.closest('#demoReqDesktopNotifBtn')) {
+      accountPopoverOpen = false;
+      renderSidebar();
+      if (!('Notification' in window)) {
+        showToast('当前浏览器不支持桌面系统通知，站内通知与未读标记仍正常可用', true);
+      } else if (window.Notification.permission === 'granted') {
+        showToast('已获得后台桌面通知授权：切到后台标签页时将发系统通知（与站内通知互斥不双弹）');
+      } else {
+        window.Notification.requestPermission().then(function (perm) {
+          renderSidebar();
+          showToast(perm === 'granted' ? '已授权后台桌面通知' : '未授予系统通知权限，将继续使用站内通知与未读标记', perm !== 'granted');
+        });
+      }
+      return;
+    }
+
+    // 会话右键菜单 / 群聊更多(···) 菜单触发与动作
+    var openCtxBtn = target.closest('[data-open-thread-ctx]');
+    if (openCtxBtn) {
+      ev.stopPropagation();
+      var rect = openCtxBtn.getBoundingClientRect();
+      openThreadContextMenu(openCtxBtn.getAttribute('data-open-thread-ctx'), rect.left - 160, rect.bottom + 4);
+      return;
+    }
+    var ctxNotifyBtn = target.closest('[data-ctx-notify]');
+    if (ctxNotifyBtn) {
+      ev.stopPropagation();
+      var nMode = ctxNotifyBtn.getAttribute('data-ctx-notify');
+      var nThId = ctxNotifyBtn.getAttribute('data-ctx-thread');
+      setThreadPref(nThId, { notifyMode: nMode });
+      closeThreadContextMenu();
+      renderAll();
+      var modeTxt = nMode === 'all' ? '全部消息' : (nMode === 'mention_me' ? '仅 @我' : '免打扰');
+      showToast('已将该群通知设为「' + modeTxt + '」（仅对当前账号生效）');
+      return;
+    }
+    var ctxActBtn = target.closest('[data-ctx-act]');
+    if (ctxActBtn) {
+      ev.stopPropagation();
+      var actName = ctxActBtn.getAttribute('data-ctx-act');
+      var cThId = ctxActBtn.getAttribute('data-ctx-thread');
+      var cTh = state.threads.find(function (t) { return t.id === cThId; });
+      closeThreadContextMenu();
+      if (!cTh) return;
+      if (actName === 'toggle-pin') {
+        var curPin = getThreadPref(cThId).pinned;
+        setThreadPref(cThId, { pinned: !curPin });
+        renderAll();
+        showToast(!curPin ? '已置顶会话：' + cTh.name : '已取消置顶');
+      } else if (actName === 'toggle-unread') {
+        var stNow = getThreadUnreadStats(cTh);
+        if (stNow.totalUnread > 0) {
+          markThreadAllRead(cThId);
+          showToast('已标为已读');
+        } else {
+          setThreadPref(cThId, { manualUnread: true });
+          showToast('已标为未读');
+        }
+        renderAll();
+      } else if (actName === 'toggle-archive') {
+        var curArch = getThreadPref(cThId).archived;
+        setThreadPref(cThId, { archived: !curArch });
+        if (curArch && getVisibleThreads(getProject(state.activeProjectId), state.currentUserId).archived.length === 0) {
+          state.archivedDrawerOpen = false;
+        }
+        renderAll();
+        showToast(!curArch ? '已归档至顶部「归档会话」' : '已取消归档，移回主会话列表');
+      } else if (actName === 'delete' || actName === 'leave') {
+        openModal({ kind: 'confirm-delete-thread', threadId: cThId, act: actName });
+      }
+      return;
+    }
+    if (target.closest('#confirmDeleteThreadBtn')) {
+      var delBtn = target.closest('#confirmDeleteThreadBtn');
+      var delThId = delBtn.getAttribute('data-thread-id');
+      var delAct = delBtn.getAttribute('data-del-act');
+      var delTh = state.threads.find(function (t) { return t.id === delThId; });
+      if (delTh) {
+        if (delAct === 'leave' && delTh.kind === 'small_group') {
+          delTh.members = (delTh.members || []).filter(function (mId) { return mId !== state.currentUserId; });
+          delTh.sub = '小群 · ' + delTh.members.length + ' 人';
+          markThreadAllRead(delThId, state.currentUserId);
+          if (state.activeThreadId === delThId) state.activeThreadId = null;
+          showToast('已退出小群「' + delTh.name + '」');
+        } else {
+          state.threads = state.threads.filter(function (t) { return t.id !== delThId; });
+          Object.keys(state.unreadMsgIdsByUser || {}).forEach(function (uId) {
+            if (state.unreadMsgIdsByUser[uId]) delete state.unreadMsgIdsByUser[uId][delThId];
+          });
+          notifyCards = notifyCards.filter(function (c) { return c.threadId !== delThId; });
+          delete state.draftByThread[delThId];
+          if (state.activeThreadId === delThId) state.activeThreadId = null;
+          addActivity(delTh.projectId, currentUser().name, '删除了会话「' + delTh.name + '」');
+          showToast('已删除会话「' + delTh.name + '」');
+        }
+      }
+      closeModal();
+      renderAll();
+      return;
+    }
+
+    // 归档抽屉与置顶折叠开关
+    if (target.closest('#openArchivedDrawerBtn')) {
+      saveCurrentChatDraft();
+      state.archivedDrawerOpen = true;
+      renderAll();
+      return;
+    }
+    if (target.closest('#closeArchivedDrawerBtn')) {
+      saveCurrentChatDraft();
+      state.archivedDrawerOpen = false;
+      renderAll();
+      return;
+    }
+    if (target.closest('#togglePinnedThreadsBtn') || target.closest('#expandPinnedThreadsBar')) {
+      ensureChatStateMaps();
+      state.pinnedCollapsedByUser[state.currentUserId] = !state.pinnedCollapsedByUser[state.currentUserId];
+      renderAll();
+      return;
+    }
+
+    // 点击列表中的 [有人@我] / [@所有人] 或群顶浮条「定位下一条 ↓」
+    var jmpMen = target.closest('[data-jump-mention]') || target.closest('[data-jump-next-mention]');
+    if (jmpMen) {
+      ev.stopPropagation();
+      var jKind = jmpMen.getAttribute('data-jump-mention') || jmpMen.getAttribute('data-jump-next-mention');
+      var jThId = jmpMen.getAttribute('data-thread-id');
+      var jTh = state.threads.find(function (t) { return t.id === jThId; });
+      if (jTh) {
+        var jStats = getThreadUnreadStats(jTh);
+        var targetMsgId = jKind === 'me'
+          ? (jStats.mentionMeIds[0] || jStats.mentionAllIds[0])
+          : (jStats.mentionAllIds[0] || jStats.mentionMeIds[0]);
+        jumpToThreadMessage(jTh.projectId, jTh.id, targetMsgId);
+      }
+      return;
+    }
+    var markReadBtn = target.closest('[data-mark-thread-read]');
+    if (markReadBtn) {
+      markThreadAllRead(markReadBtn.getAttribute('data-mark-thread-read'));
+      renderAll();
+      showToast('已标记当前群聊全部消息为已读');
+      return;
+    }
+    if (target.closest('#scrollToLatestBtn')) {
+      var ltThId = target.closest('#scrollToLatestBtn').getAttribute('data-thread-id');
+      markThreadAllRead(ltThId);
+      chatPendingScroll = { kind: 'bottom' };
+      renderAll();
+      return;
     }
 
     // 改动标注角标
@@ -3889,6 +5105,7 @@
     }
     var openProj = target.closest('[data-open-project]');
     if (openProj && !target.closest('[data-stop-prop]')) {
+      saveCurrentChatDraft();
       state.activeProjectId = openProj.getAttribute('data-open-project');
       state.activeView = 'project';
       clearToast();
@@ -3906,10 +5123,16 @@
     // 项目内 Tab 切换 / 右侧配置栏折叠
     var pTab = target.closest('[data-project-tab]');
     if (pTab) {
+      var wasChat = isOnProjectChatPage();
+      saveCurrentChatDraft();
       state.activeProjectTab = pTab.getAttribute('data-project-tab');
       state.selectedAssetIds = [];
       clearToast();
       renderAll();
+      if (wasChat && !isOnProjectChatPage() && notifyCards.length) {
+        notifyCollapsed = false;
+        scheduleNotifyAutoCollapse(2000);
+      }
       return;
     }
     if (target.closest('#toggleConfigRailBtn')) {
@@ -4357,14 +5580,14 @@
         showToast('请输入项目群聊主题名称', true);
         return;
       }
-      var finalTitle = rawTitle || '项目助手';
       var newThId = 'th-' + (++nextId);
       if (kindNt === 'group') {
         state.threads.unshift({
           id: newThId,
           projectId: projNt.id,
           kind: 'group',
-          name: finalTitle,
+          creatorId: state.currentUserId,
+          name: rawTitle,
           sub: '全员可见 · ' + projNt.members.length + ' 人',
           members: projNt.members.map(function (m) { return m.userId; }),
           messages: [
@@ -4373,12 +5596,50 @@
               sender: '系统',
               senderKind: 'system',
               time: nowTime(),
-              text: currentUser().name + ' 创建了项目公开群聊「' + finalTitle + '」，本项目全体成员可见并可参与讨论。',
+              text: currentUser().name + ' 创建了项目公开群聊「' + rawTitle + '」，本项目全体成员可见并可参与讨论。',
             },
           ],
         });
-        addActivity(projNt.id, currentUser().name, '新建了项目群聊「' + finalTitle + '」');
+        addActivity(projNt.id, currentUser().name, '新建了项目群聊「' + rawTitle + '」');
+        state.activeThreadId = newThId;
+        closeModal();
+        renderAll();
+        showToast('已新建项目公开群聊：' + rawTitle);
+      } else if (kindNt === 'small_group') {
+        var picked = Array.isArray(modalState.smallMemberIds)
+          ? modalState.smallMemberIds.slice()
+          : projNt.members.filter(function (m) { return m.userId !== state.currentUserId; }).slice(0, 2).map(function (m) { return m.userId; });
+        if (picked.length === 0) {
+          showToast('请至少选择 1 位小群成员', true);
+          return;
+        }
+        var smallMembers = [state.currentUserId].concat(picked.filter(function (id) { return id !== state.currentUserId; }));
+        var autoSmallTitle = smallMembers.map(function (id) { return getUser(id).name; }).join('、') + ' 的小群';
+        var finalSmallTitle = rawTitle || autoSmallTitle;
+        state.threads.unshift({
+          id: newThId,
+          projectId: projNt.id,
+          kind: 'small_group',
+          creatorId: state.currentUserId,
+          name: finalSmallTitle,
+          sub: '小群 · ' + smallMembers.length + ' 人',
+          members: smallMembers,
+          messages: [
+            {
+              id: 'm-' + (++nextId),
+              sender: '系统',
+              senderKind: 'system',
+              time: nowTime(),
+              text: currentUser().name + ' 创建了多人小群「' + finalSmallTitle + '」（仅群内 ' + smallMembers.length + ' 人可见）。',
+            },
+          ],
+        });
+        state.activeThreadId = newThId;
+        closeModal();
+        renderAll();
+        showToast('已新建多人小群：' + finalSmallTitle);
       } else {
+        var finalTitle = rawTitle || '项目助手';
         state.threads.unshift({
           id: newThId,
           projectId: projNt.id,
@@ -4398,11 +5659,11 @@
             },
           ],
         });
+        state.activeThreadId = newThId;
+        closeModal();
+        renderAll();
+        showToast('已新建个人项目助手对话：' + finalTitle);
       }
-      state.activeThreadId = newThId;
-      closeModal();
-      renderAll();
-      showToast(kindNt === 'group' ? '已新建项目群聊（全员可见）：' + finalTitle : '已新建个人项目助手对话：' + finalTitle);
       return;
     }
 
@@ -4706,9 +5967,32 @@
     // 会话交互（切换会话 / @ 浮层 / 胶囊下拉 / 快捷词 / 发送 / 确认创建 / 拉群 / 转任务 / 同步定稿）
     var selTh = target.closest('[data-select-thread]');
     if (selTh) {
-      state.activeThreadId = selTh.getAttribute('data-select-thread');
+      saveCurrentChatDraft();
+      var nextThId = selTh.getAttribute('data-select-thread');
+      state.activeThreadId = nextThId;
       chatMentionOpen = false;
       chatCompMenu = null;
+      var savedPos = state.scrollPosByThread && state.scrollPosByThread[nextThId];
+      var targetThObj = state.threads.find(function (t) { return t.id === nextThId; });
+      if (savedPos && !savedPos.atBottom) {
+        // 切回上次定格的历史阅读位置，不强行拉到底部、也不清掉下方未读
+        chatPendingScroll = { kind: 'preserve', top: savedPos.top };
+        if (targetThObj) {
+          var stRestore = getThreadUnreadStats(targetThObj);
+          if (stRestore.totalUnread > 0) {
+            chatBelowNewCountByThread[nextThId] = Math.max(chatBelowNewCountByThread[nextThId] || 0, stRestore.totalUnread);
+          }
+        }
+      } else {
+        chatPendingScroll = { kind: 'bottom' };
+        if (targetThObj) {
+          var stObj = getThreadUnreadStats(targetThObj);
+          // 首次进入或上次停在底部且无未读 @ 时，切入底部自动已读；若有未读 @ 则保留给顶部定位条
+          if (stObj.totalUnread > 0 && stObj.mentionMeIds.length === 0 && stObj.mentionAllIds.length === 0) {
+            markThreadAllRead(nextThId);
+          }
+        }
+      }
       renderAll();
       return;
     }
@@ -5648,6 +6932,17 @@
         renderAll();
         showToast(nrTask.humanNeedsReview ? '已开启：提交后需负责人验收' : '已关闭：提交即完成');
       }
+    } else if (t.hasAttribute('data-small-pick-member') && modalState && modalState.kind === 'create-thread') {
+      var ntInS = document.getElementById('ntThreadNameInput');
+      if (ntInS) modalState.threadName = ntInS.value;
+      var projS = getProject(state.activeProjectId);
+      if (!Array.isArray(modalState.smallMemberIds)) {
+        modalState.smallMemberIds = projS ? projS.members.filter(function (m) { return m.userId !== state.currentUserId; }).slice(0, 2).map(function (m) { return m.userId; }) : [];
+      }
+      var smUid = t.getAttribute('data-small-pick-member');
+      if (t.checked && modalState.smallMemberIds.indexOf(smUid) === -1) modalState.smallMemberIds.push(smUid);
+      else if (!t.checked) modalState.smallMemberIds = modalState.smallMemberIds.filter(function (x) { return x !== smUid; });
+      renderModalIfOpen();
     } else if (t.hasAttribute('data-change-member-role')) {
       var muid = t.getAttribute('data-change-member-role');
       var prj = getProject(state.activeProjectId);
@@ -5659,10 +6954,45 @@
     }
   });
 
+  // 右键点击会话列表项直接弹出类微信快捷菜单
+  document.addEventListener('contextmenu', function (ev) {
+    var row = ev.target && ev.target.closest('[data-select-thread]');
+    if (!row) return;
+    ev.preventDefault();
+    openThreadContextMenu(row.getAttribute('data-select-thread'), ev.clientX, ev.clientY);
+  });
+
+  // 实时保存当前会话输入草稿（切群/跳转返回均无损保留）
+  document.addEventListener('input', function (ev) {
+    if (ev.target && ev.target.id === 'chatInput' && state.activeThreadId) {
+      ensureChatStateMaps();
+      var val = ev.target.value || '';
+      if (val) state.draftByThread[state.activeThreadId] = val;
+      else delete state.draftByThread[state.activeThreadId];
+      persistState();
+    }
+  });
+
+  // 监听群消息滚动位置：实时定格每个会话的阅读进度，滑到底部自动清除「下方有 N 条新消息」胶囊
+  document.addEventListener('scroll', function (ev) {
+    var box = ev.target;
+    if (!box || box.id !== 'chatMessages' || !state.activeThreadId) return;
+    ensureChatStateMaps();
+    var atBottom = (box.scrollHeight - box.scrollTop - box.clientHeight) <= 32;
+    chatScrollTopByThread[state.activeThreadId] = box.scrollTop;
+    chatIsAtBottomByThread[state.activeThreadId] = atBottom;
+    state.scrollPosByThread[state.activeThreadId] = { top: box.scrollTop, atBottom: atBottom };
+    if (atBottom && chatBelowNewCountByThread[state.activeThreadId] > 0) {
+      markThreadAllRead(state.activeThreadId);
+      renderAll();
+    }
+  }, true);
+
   document.addEventListener('keydown', function (ev) {
     if (ev.key === 'Escape') {
       closeModal();
       closeAnnotPopover();
+      closeThreadContextMenu();
       memberPopoverOpen = false;
       accountPopoverOpen = false;
       projCardMenuId = null;
@@ -5676,7 +7006,88 @@
     }
   });
 
-  // 首次启动渲染
+  // 首次启动渲染：默认在右上角展示极简聚合通知（汇总 3 个非当前群的未读与 @提醒，可一键收起为单行灵动胶囊）
+  if (state.currentUserId === 'u-chen') {
+    var seedNotifs = [
+      {
+        id: 'nc-init-1',
+        projectId: 'p-launch',
+        threadId: 'th-group-2',
+        msgId: 'm-g2-2',
+        projectName: '秋季新品全渠道发布筹备',
+        threadName: '项目材料撰写与修改',
+        sender: '林知夏',
+        type: 'mention_me',
+        label: '林知夏 @了你',
+        summary: '请确认一下重点客户预告函的落款署名…',
+        mergedCount: 1,
+        time: '15:16',
+        createdAt: Date.now() - 1000,
+      },
+      {
+        id: 'nc-init-2',
+        projectId: 'p-qa',
+        threadId: 'th-qa-group-1',
+        msgId: 'm-qa-g2',
+        projectName: 'Q4 客户端发版质量验收',
+        threadName: 'Q4 发版回归同步群',
+        sender: '林知夏',
+        type: 'mention_me',
+        label: '林知夏 @了你',
+        summary: '第二轮断线重连压测已全部通过，可以签收',
+        mergedCount: 1,
+        time: '15:05',
+        createdAt: Date.now() - 2000,
+      },
+      {
+        id: 'nc-init-3',
+        projectId: 'p-launch',
+        threadId: 'th-small-1',
+        msgId: 'm-sm-3',
+        projectName: '秋季新品全渠道发布筹备',
+        threadName: '陈浩、林知夏、苏晚 的小群',
+        sender: '林知夏',
+        type: 'normal',
+        label: '林知夏',
+        summary: '右下角二维码再稍微放大 10% 会更方便扫码',
+        mergedCount: 2,
+        time: '15:08',
+        createdAt: Date.now() - 3000,
+      },
+    ];
+    seedNotifs.forEach(function (item) {
+      if (item.threadId !== state.activeThreadId) notifyCards.push(item);
+    });
+  }
+  // 鼠标悬停在右上角通知浮层上时暂停自动折叠与水波条，移开后从剩余时间继续倒计时
+  var notifRootEl = document.getElementById('notifyCardRoot');
+  if (notifRootEl) {
+    notifRootEl.addEventListener('mouseenter', function () {
+      notifyHoverPaused = true;
+      if (notifyAutoCollapseTimer) {
+        clearTimeout(notifyAutoCollapseTimer);
+        notifyAutoCollapseTimer = null;
+        notifyCollapseRemainingMs = Math.max(200, notifyCollapseRemainingMs - (Date.now() - notifyCollapseStartedAt));
+      }
+    });
+    notifRootEl.addEventListener('mouseleave', function () {
+      notifyHoverPaused = false;
+      if (notifyAutoCollapseActive && !notifyCollapsed && notifyCards.length) {
+        notifyCollapseStartedAt = Date.now();
+        notifyAutoCollapseTimer = setTimeout(function () {
+          notifyAutoCollapseTimer = null;
+          notifyAutoCollapseActive = false;
+          if (notifyHoverPaused || !notifyCards.length) return;
+          notifyCollapsed = true;
+          renderNotifyCards();
+        }, notifyCollapseRemainingMs);
+      }
+    });
+  }
+
   syncAnnotClass();
   renderAll();
+  if (notifyCards.length && !isOnProjectChatPage()) {
+    scheduleNotifyAutoCollapse(2000);
+  }
 })();

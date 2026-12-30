@@ -2,9 +2,9 @@
 window.MW_INITIAL_DATA = function buildInitialData() {
   return {
     currentUserId: 'u-chen',
-    activeView: 'projects', // 'projects' | 'inbox' | 'experts' | 'project' | 'personal-chat' | 'personal-space' | 'automation' | 'knowledge'
+    activeView: 'project', // 'projects' | 'inbox' | 'experts' | 'project' | 'personal-chat' | 'personal-space' | 'automation' | 'knowledge'
     activeProjectId: 'p-launch',
-    activeProjectTab: 'tasks', // 'chat' | 'tasks' | 'assets' | 'activity'
+    activeProjectTab: 'chat', // 'chat' | 'tasks' | 'assets' | 'activity'
     taskViewMode: 'kanban', // 'kanban' | 'blueprint'
     taskFilter: 'all', // 'all' | 'owner' | 'executor' | 'review'
     taskOnlyBlocked: false,
@@ -18,12 +18,62 @@ window.MW_INITIAL_DATA = function buildInitialData() {
     activitySubTab: 'mine', // 'mine' | 'member'
     inboxFilter: 'all', // 'all' | 'review' | 'outbound' | 'join' | 'blocked'
     expertsSubTab: 'mine', // 'mine' | 'runtimes' | 'others' | 'tools'
-    activeThreadId: 'th-assistant',
+    activeThreadId: 'th-group-1',
     configRailByTab: { chat: false, tasks: false, assets: true, activity: true },
     spacesCollapsed: false,
     blueprintDraftByProj: {},
     blueprintPublishedByProj: {},
     annotateMode: false,
+    chatSoundEnabled: true,
+    pinnedCollapsedByUser: {},
+    archivedDrawerOpen: false,
+    draftByThread: {
+      'th-small-1': '主视觉初稿我建议先把主标题字号再放大一档，',
+    },
+    // 按「账号 + 会话」独立维护个人偏好（通知三档互斥、置顶、归档、手动标未读）
+    threadPrefsByUser: {
+      'u-chen': {
+        'th-group-1': { notifyMode: 'all', pinned: true, archived: false, manualUnread: false },
+        'th-group-2': { notifyMode: 'all', pinned: true, archived: false, manualUnread: false },
+        'th-small-1': { notifyMode: 'all', pinned: true, archived: false, manualUnread: false },
+        'th-group-3': { notifyMode: 'mute', pinned: false, archived: false, manualUnread: false },
+        'th-group-4': { notifyMode: 'mention_me', pinned: false, archived: false, manualUnread: false },
+        'th-group-5': { notifyMode: 'mention_me', pinned: false, archived: false, manualUnread: false },
+        'th-group-arch-1': { notifyMode: 'all', pinned: false, archived: true, manualUnread: false },
+        'th-group-arch-2': { notifyMode: 'mute', pinned: false, archived: true, manualUnread: false },
+        'th-qa-group-1': { notifyMode: 'all', pinned: false, archived: false, manualUnread: false },
+      },
+      'u-lin': {
+        'th-group-1': { notifyMode: 'all', pinned: true, archived: false, manualUnread: false },
+        'th-group-3': { notifyMode: 'mute', pinned: false, archived: false, manualUnread: false },
+        'th-group-arch-1': { notifyMode: 'all', pinned: false, archived: true, manualUnread: false },
+      },
+      'u-su': {
+        'th-small-1': { notifyMode: 'all', pinned: true, archived: false, manualUnread: false },
+        'th-group-3': { notifyMode: 'mute', pinned: false, archived: false, manualUnread: false },
+      },
+    },
+    // 按「账号 + 会话」维护消息级未读集合（保证跳转定位 @ 原文时不清除中间未读）
+    unreadMsgIdsByUser: {
+      'u-chen': {
+        'th-group-1': ['m-g-4', 'm-g-5', 'm-g-6', 'm-g-7', 'm-g-8'],
+        'th-group-2': ['m-g2-2'],
+        'th-small-1': ['m-sm-2', 'm-sm-3'],
+        'th-group-3': ['m-g3-1', 'm-g3-2'],
+        'th-group-4': ['m-g4-1', 'm-g4-2'],
+        'th-group-5': ['m-g5-1'],
+        'th-qa-group-1': ['m-qa-g2'],
+      },
+      'u-lin': {
+        'th-group-1': ['m-g-2', 'm-g-7'],
+        'th-small-1': ['m-sm-3'],
+        'th-qa-group-1': ['m-qa-g1'],
+      },
+      'u-su': {
+        'th-group-1': ['m-g-7', 'm-g-8'],
+        'th-small-1': ['m-sm-2'],
+      },
+    },
 
     // 成员基础资料（角色按项目独立维护，不写死全局角色）
     users: [
@@ -991,16 +1041,24 @@ window.MW_INITIAL_DATA = function buildInitialData() {
       },
     ],
 
-    // 项目会话（群聊对项目全员公开可见；1v1 项目助手按 ownerId 仅本人可见）
+    // 项目会话（项目公开群 + 多人小群 + 个人项目助手）
     threads: [
       {
         id: 'th-group-1',
         projectId: 'p-launch',
         kind: 'group',
+        creatorId: 'u-chen',
         name: '发布会核心口径对齐群',
         sub: '项目全员可见 · 4 人',
         members: ['u-chen', 'u-wang', 'u-lin', 'u-su'],
         messages: [
+          {
+            id: 'm-g-0',
+            sender: '王明',
+            senderId: 'u-wang',
+            time: '今天 13:50',
+            text: '各位，下午三点前我们把发布会核心卖点、竞品报价表和主视觉三件事收个口，方便下游文案直接开跑。',
+          },
           {
             id: 'm-g-1',
             sender: '林知夏',
@@ -1016,6 +1074,217 @@ window.MW_INITIAL_DATA = function buildInitialData() {
             time: '今天 14:32',
             text: '拍板：竞品对比报告里补上 B 竞品 Q4 企业版阶梯价，并把“零切换成本与本地安全处理”放到对比表首行。',
             canSyncTaskId: 'T-102',
+          },
+          {
+            id: 'm-g-3',
+            sender: '苏晚',
+            senderId: 'u-su',
+            time: '今天 14:40',
+            text: '收到，主视觉海报的卖点标语我也同步对齐这一版口径，高清图在本地目录渲染完就传预览。',
+          },
+          {
+            id: 'm-g-4',
+            sender: '林知夏',
+            senderId: 'u-lin',
+            time: '今天 14:52',
+            mentions: ['u-chen'],
+            text: '@陈浩 竞品对比报告的阶梯价明细已经补好草稿，请确认一下企业版 50 人档位是否要单列一行？',
+          },
+          {
+            id: 'm-g-5',
+            sender: '王明',
+            senderId: 'u-wang',
+            time: '今天 14:58',
+            text: '我顺手核了下法务口径，公开官网报价只要标注采集日期就没问题。',
+          },
+          {
+            id: 'm-g-6',
+            sender: '苏晚',
+            senderId: 'u-su',
+            time: '今天 15:05',
+            mentions: ['u-chen'],
+            text: '@陈浩 主视觉浅蓝白和深空蓝两版配色我都导出了，你更倾向哪一版上首屏？',
+          },
+          {
+            id: 'm-g-7',
+            sender: '王明',
+            senderId: 'u-wang',
+            time: '今天 15:12',
+            mentionAll: true,
+            text: '@所有人 今晚 18:00 前请把各自负责的交付稿上传到项目资产「任务交付」目录，明天一早总彩排。',
+          },
+          {
+            id: 'm-g-8',
+            sender: '林知夏',
+            senderId: 'u-lin',
+            time: '今天 15:18',
+            text: '收到，我这边 17:30 前把 v2 对比报告归档上去。',
+          },
+        ],
+      },
+      {
+        id: 'th-group-2',
+        projectId: 'p-launch',
+        kind: 'group',
+        creatorId: 'u-lin',
+        name: '项目材料撰写与修改',
+        sub: '项目全员可见 · 4 人',
+        members: ['u-chen', 'u-wang', 'u-lin', 'u-su'],
+        messages: [
+          {
+            id: 'm-g2-1',
+            sender: '林知夏',
+            senderId: 'u-lin',
+            time: '今天 13:20',
+            text: '官网首屏文案和公众号长文的提纲我都放在共享资料里了，欢迎随时提修改建议。',
+          },
+          {
+            id: 'm-g2-2',
+            sender: '林知夏',
+            senderId: 'u-lin',
+            time: '今天 15:16',
+            mentions: ['u-chen'],
+            text: '@陈浩 请确认一下重点客户预告函的落款署名，是要写产品团队还是市场部？',
+          },
+        ],
+      },
+      {
+        id: 'th-small-1',
+        projectId: 'p-launch',
+        kind: 'small_group',
+        creatorId: 'u-chen',
+        name: '陈浩、林知夏、苏晚 的小群',
+        sub: '小群 · 3 人',
+        members: ['u-chen', 'u-lin', 'u-su'],
+        messages: [
+          {
+            id: 'm-sm-1',
+            sender: '苏晚',
+            senderId: 'u-su',
+            time: '今天 13:10',
+            text: '拉个小群先快速过一下海报的视觉细节，定稿后再发大群同步。',
+          },
+          {
+            id: 'm-sm-2',
+            sender: '苏晚',
+            senderId: 'u-su',
+            time: '今天 15:02',
+            text: '刚导出一版投屏测试图，白底科技蓝在会议室大屏上清晰度最好。',
+          },
+          {
+            id: 'm-sm-3',
+            sender: '林知夏',
+            senderId: 'u-lin',
+            time: '今天 15:08',
+            text: '赞同，右下角二维码再稍微放大 10% 会更方便扫码。',
+          },
+        ],
+      },
+      {
+        id: 'th-group-3',
+        projectId: 'p-launch',
+        kind: 'group',
+        creatorId: 'u-wang',
+        name: '测试自测与日志同步群',
+        sub: '项目全员可见 · 4 人',
+        members: ['u-chen', 'u-wang', 'u-lin', 'u-su'],
+        extraUnreadByUser: { 'u-chen': 10 },
+        messages: [
+          {
+            id: 'm-g3-1',
+            sender: '王明',
+            senderId: 'u-wang',
+            time: '今天 14:10',
+            text: '自动回归流水线 #204 跑完了，20 组用例全绿，日志已自动同步。',
+          },
+          {
+            id: 'm-g3-2',
+            sender: '林知夏',
+            senderId: 'u-lin',
+            time: '今天 14:55',
+            text: '我这边也补跑了一遍移动端弱网回放，体验流畅。',
+          },
+        ],
+      },
+      {
+        id: 'th-group-4',
+        projectId: 'p-launch',
+        kind: 'group',
+        creatorId: 'u-chen',
+        name: '外发渠道排期同步群',
+        sub: '项目全员可见 · 4 人',
+        members: ['u-chen', 'u-wang', 'u-lin', 'u-su'],
+        extraUnreadByUser: { 'u-chen': 2 },
+        messages: [
+          {
+            id: 'm-g4-1',
+            sender: '王明',
+            senderId: 'u-wang',
+            time: '今天 14:20',
+            mentionAll: true,
+            text: '@所有人 各渠道投放位排期表已更新，请各自核对上线时间窗口。',
+          },
+          {
+            id: 'm-g4-2',
+            sender: '林知夏',
+            senderId: 'u-lin',
+            time: '今天 14:46',
+            text: '微信公众号已锁定 12-22 上午 11:00 推送。',
+          },
+        ],
+      },
+      {
+        id: 'th-group-5',
+        projectId: 'p-launch',
+        kind: 'group',
+        creatorId: 'u-wang',
+        name: '全员体验反馈大群',
+        sub: '项目全员可见 · 4 人',
+        members: ['u-chen', 'u-wang', 'u-lin', 'u-su'],
+        extraUnreadByUser: { 'u-chen': 106 },
+        messages: [
+          {
+            id: 'm-g5-1',
+            sender: '苏晚',
+            senderId: 'u-su',
+            time: '今天 15:10',
+            text: '汇总了 100+ 条内测体验建议，高频诉求集中在快捷键与消息提醒。',
+          },
+        ],
+      },
+      {
+        id: 'th-group-arch-1',
+        projectId: 'p-launch',
+        kind: 'group',
+        creatorId: 'u-chen',
+        name: '前期立项调研讨论群',
+        sub: '项目全员可见 · 4 人',
+        members: ['u-chen', 'u-wang', 'u-lin', 'u-su'],
+        messages: [
+          {
+            id: 'm-ga1-1',
+            sender: '陈浩',
+            senderId: 'u-chen',
+            time: '12-05 18:00',
+            text: '立项调研已全部归档，本群先归档保留记录，有需要可随时翻查。',
+          },
+        ],
+      },
+      {
+        id: 'th-group-arch-2',
+        projectId: 'p-launch',
+        kind: 'group',
+        creatorId: 'u-su',
+        name: '旧版视觉风格备选群',
+        sub: '项目全员可见 · 4 人',
+        members: ['u-chen', 'u-wang', 'u-lin', 'u-su'],
+        messages: [
+          {
+            id: 'm-ga2-1',
+            sender: '苏晚',
+            senderId: 'u-su',
+            time: '12-08 16:30',
+            text: '最终选定了浅色科技蓝白方向，历史备选方案留在此群归档。',
           },
         ],
       },
@@ -1061,6 +1330,7 @@ window.MW_INITIAL_DATA = function buildInitialData() {
         id: 'th-qa-group-1',
         projectId: 'p-qa',
         kind: 'group',
+        creatorId: 'u-chen',
         name: 'Q4 发版回归同步群',
         sub: '项目全员可见 · 2 人',
         members: ['u-chen', 'u-lin'],
@@ -1071,6 +1341,14 @@ window.MW_INITIAL_DATA = function buildInitialData() {
             senderId: 'u-chen',
             time: '今天 11:32',
             text: '弱网回归第一轮报告已提交，大家确认没有高危遗留问题后我们就安排灰度签收。',
+          },
+          {
+            id: 'm-qa-g2',
+            sender: '林知夏',
+            senderId: 'u-lin',
+            time: '今天 15:05',
+            mentions: ['u-chen'],
+            text: '@陈浩 第二轮断线重连压测已全部通过，可以安排签收发版了。',
           },
         ],
       },
@@ -1278,10 +1556,10 @@ window.MW_INITIAL_DATA = function buildInitialData() {
         newWay: '统一为「任务」页（保留原版 4 列看板 + 自动生成的任务流程视图），并将个人 AI 干活对话直接嵌进任务详情右侧，交付物自动归档进资产库。',
       },
       chat: {
-        title: '填实「项目会话」，去掉各页底部悬浮输入框',
+        title: '填实「项目会话」：未读红点、跨页通知音频、置顶归档与右键免打扰',
         kind: '优化',
-        oldWay: '会话页留白，但在动态/计划/资产页底部都挂了收起式悬浮输入框，容易遮挡内容。',
-        newWay: '统一收口到「会话」页，提供「项目助手」与「项目群聊」，支持自然语言查进度、拆任务、原地拉群、@ 引用资产及群结论一键同步到任务。',
+        oldWay: '群聊缺少未读汇总、跨页面通知与免打扰设置，创建后也不能删除，多群并行时难以快速定位 @ 消息。',
+        newWay: '覆盖项目公开群与多人小群：支持项目/会话红点、99+ 未读、@我/@所有人 定位高亮且不清除中间未读、输入草稿保留、右上角站内通知与音频提醒、置顶折叠与归档会话箱，以及右键菜单一步切换三档免打扰与删除/退出群聊。',
       },
       activity: {
         title: '「动态」专注呈现操作记录',
